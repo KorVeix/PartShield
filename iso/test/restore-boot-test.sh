@@ -26,11 +26,17 @@ docker run --rm --privileged -v "$WORK:/work" \
     -v "$HERE/restore-boot/make-disk.sh:/make-disk.sh:ro" debian:trixie bash /make-disk.sh | tail -1
 
 echo "==> 2. Copia y restauración con PartShield"
-(cd "$ROOT" && PARTSHIELD_BOOT_E2E_DIR="$WORK" \
-    cargo test -q -p partshield-gui restore_images_for_boot_test -- --nocapture 2>&1 | grep -E "^(restaurado|copia|test result|.*panicked)" || true)
-for n in por-particiones-igual por-particiones-mayor un-archivo-igual un-archivo-mayor; do
-    [ -f "$WORK/$n.img" ] || { echo "FALLO: no se generó $n.img"; exit 1; }
-done
+# En un kernel que no monta FAT (algunos contenedores) la ESP y el disco en
+# un archivo salen «Invalid» porque el paso de montaje falla: aquí importa
+# que se restauren y arranquen.
+if ! (cd "$ROOT" && PARTSHIELD_BOOT_E2E_DIR="$WORK" \
+    cargo test -q -p partshield-gui restore_images_for_boot_test -- --nocapture) \
+    >"$WORK/restaurar.log" 2>&1; then
+    grep -E "^(restaurado|copia)|panicked|Err" -A3 "$WORK/restaurar.log" | cut -c1-1500
+    echo "FALLO: la copia o la restauración no terminaron (ver $WORK/restaurar.log)"
+    exit 1
+fi
+grep -E "^(restaurado|copia)" "$WORK/restaurar.log"
 
 echo "==> 3. Arranque en QEMU"
 docker run --rm "${KVM[@]}" -v "$WORK:/work" \
