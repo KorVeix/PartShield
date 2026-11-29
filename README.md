@@ -35,7 +35,9 @@
 > **Alpha.** Don't use PartShield as your only backup yet. Before backing up
 > an NTFS partition, shut Windows down completely (`shutdown /s /t 0`):
 > hibernation and Fast Startup leave NTFS unclosed, and PartShield will not
-> mark such a backup as verified.
+> mark such a backup as verified. The progress bar advances per partition,
+> not per byte: during a large copy it sits still for a long time while
+> PartShield is working.
 
 **What it does today**
 
@@ -46,11 +48,17 @@
   checked partition by partition.
 - Warns about unclosed NTFS and BitLocker before copying, and never reports
   those backups as verified.
-- Restores from the command line (`partshield restore`, `restore-layout`).
+- Restores a whole disk from the GUI: pick the backup, pick the disk, and
+  confirm with the disk's model and serial number. It works for a backup
+  made partition by partition and for a whole disk in a single file, also
+  onto a larger disk, and onto a smaller one when the last partition is a
+  Btrfs whose data fits.
+- Restores single partitions and subvolumes from the command line
+  (`partshield restore`, `restore-layout`).
 
 **What it doesn't do yet**
 
-- **Restore from the GUI.** Restoring is command line only.
+- **Real progress.** No percentage by bytes or time left yet.
 - **Used-block images.** Sector-by-sector backups copy free space too, so a
   half-empty NTFS partition takes as long as a full one.
 - **LUKS unlocking.** An encrypted partition is copied as is, still
@@ -168,9 +176,8 @@ a loop device. Read [CONTRIBUTING.md](CONTRIBUTING.md) before contributing.
 
 ## Roadmap
 
-What's planned for 0.2 (restoring from the GUI, used-block images, LUKS, real
-percentage progress, GParted on the ISO, English interface…) is in
-[ROADMAP.md](ROADMAP.md).
+What's planned for 0.2 (real percentage progress, used-block images, LUKS,
+GParted on the ISO, English interface…) is in [ROADMAP.md](ROADMAP.md).
 
 ## License
 

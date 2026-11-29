@@ -372,7 +372,14 @@ pub fn find_sets(disks: &[Disk]) -> Vec<FoundSet> {
             {
                 continue;
             }
-            let mounted = v.mountpoints.iter().find(|m| m.starts_with('/'));
+            // Ya montado (por ejemplo, el destino de una copia recién
+            // hecha): se usa donde esté. lsblk no siempre lo dice.
+            let mounted = v
+                .mountpoints
+                .iter()
+                .find(|m| m.starts_with('/'))
+                .cloned()
+                .or_else(|| mounted_at(&mut s, &v.path));
             let (root, ours) = match mounted {
                 Some(m) => (PathBuf::from(m), false),
                 None => {
@@ -403,6 +410,25 @@ pub fn find_sets(disks: &[Disk]) -> Vec<FoundSet> {
     }
     out.sort_by(|a, b| b.set.created.cmp(&a.set.created));
     out
+}
+
+/// Dónde está montado `dev`, si lo está.
+fn mounted_at(s: &mut Session, dev: &Path) -> Option<String> {
+    let out = s
+        .run_unchecked(
+            &Cmd::new("findmnt")
+                .arg("-rn")
+                .arg("-o")
+                .arg("TARGET")
+                .arg("-S")
+                .arg(dev),
+        )
+        .ok()?;
+    out.stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with('/'))
+        .map(str::to_string)
 }
 
 /// Lo que se necesita de un informe para listar y adoptar copias.
@@ -681,6 +707,12 @@ pub fn restore_targets<'a>(disks: &'a [Disk], found: &FoundSet, loops: bool) -> 
                 .any(|v| v.is_live_medium() || v.is_live_system())
         })
         .filter(|d| d.path != found.on_disk)
+        // Un disco con algo montado está en uso: no se borra.
+        .filter(|d| {
+            !d.volumes
+                .iter()
+                .any(|v| v.mountpoints.iter().any(|m| m.starts_with('/')))
+        })
         .filter(|d| loops || d.kind != "loop")
         .filter(|d| d.size >= found.min_size)
         .collect()
