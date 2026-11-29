@@ -18,4 +18,7 @@ pc=$(partclone.btrfs --version 2>&1 | grep -o 'v[0-9.]*' | head -1)
 # El usuario del live lo crea live-config (con user-setup) al arrancar.
 user=FALTA
 id -u partshield >/dev/null 2>&1 && user=ok
-say "PARTSHIELD_READY version=$ver kernel=$(uname -r) secureboot=$sb btrfs-progs=$btrfs partclone=$pc user=$user"
+# El sistema cargado en memoria (toram): el USB de arranque ya no hace falta.
+toram=0
+grep -qw toram /proc/cmdline && ! findmnt -n /run/live/medium >/dev/null 2>&1 && toram=1
+say "PARTSHIELD_READY version=$ver kernel=$(uname -r) secureboot=$sb btrfs-progs=$btrfs partclone=$pc user=$user toram=$toram"

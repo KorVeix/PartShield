@@ -91,4 +91,5 @@ sudo partshield restore --report /mnt/usb/t480/XXXX.report.json --to /dev/nvme0n
 
 | # | Fecha | ISO | Resultado | Notas |
 | --- | --- | --- | --- | --- |
-| | | | | |
+| C1 | 2026-11-27 | 20261127 | 🟢 | ESP FAT32 de 200 MiB dentro de C6: `fsck.vfat`, montaje, idéntica bit a bit y muestra. 4 s. |
+| C6 | 2026-11-27 | 20261127 | 🔴 incidencia | Disco entero desde la GUI a un disco NTFS por USB-C. La ESP, 🟢. El NTFS de 116 GiB se copió, se restauró y salió idéntico bit a bit (52 min), pero «estructura» y «montaje» fallaron: `losetup` murió al lanzarse y después los programas del sistema daban error de entrada/salida, así que las tres partes restantes no se copiaron. No falló la copia sino la lectura del sistema desde el USB. Arreglos: el sistema se carga en memoria al arrancar (`toram`), el montaje del destino se comprueba sin lanzar programas, y el error explica la causa. Pendiente de repetir. |

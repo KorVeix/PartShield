@@ -26,6 +26,9 @@ everything else in an advanced mode.
 - A whole-disk raw image is verified partition by partition (fsck and mount).
 - The space estimate counts the scratch space verification needs, and
   measures the destination even when it isn't mounted.
+- The live system is loaded into memory at boot, so a failing or unplugged
+  boot USB can't break a backup that takes hours; a second menu entry boots
+  without it. A "Refresh disks" button on the backup and restore screens.
 - Restore from the GUI: a whole disk backed up partition by partition (with
   or without its backup set) or in a single file, onto a disk of the same
   size, a larger one, or a smaller one when the last partition is a Btrfs

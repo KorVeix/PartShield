@@ -136,7 +136,7 @@ pub fn mount_source(device: &Path, fsid: &str) -> Result<SourceMount> {
     let mut s = Session::new(false);
     let mnt = PathBuf::from(RUN_DIR).join("origen").join(fsid);
     std::fs::create_dir_all(&mnt)?;
-    if !is_mountpoint(&mut s, &mnt) {
+    if !is_mountpoint(&mnt) {
         s.run(
             Cmd::new("mount")
                 .arg("-t")
@@ -155,10 +155,45 @@ pub fn mount_source(device: &Path, fsid: &str) -> Result<SourceMount> {
     })
 }
 
-pub(crate) fn is_mountpoint(s: &mut Session, path: &Path) -> bool {
-    s.run_unchecked(&Cmd::new("mountpoint").arg("-q").arg(path))
-        .map(|o| o.success)
-        .unwrap_or(false)
+/// Si `path` es un punto de montaje, leyendo /proc/self/mountinfo: sin
+/// lanzar ningún programa. Antes se usaba `mountpoint`, y no poder
+/// ejecutarlo contaba como «no está montado».
+pub(crate) fn is_mountpoint(path: &Path) -> bool {
+    let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    mount_points(&info).iter().any(|m| Path::new(m) == path)
+}
+
+/// Puntos de montaje de un /proc/self/mountinfo (quinto campo, con los
+/// espacios y demás escritos en octal: `\040`).
+fn mount_points(info: &str) -> Vec<String> {
+    info.lines()
+        .filter_map(|l| l.split(' ').nth(4))
+        .map(|m| {
+            let mut out = Vec::new();
+            let b = m.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                let octal = (b[i] == b'\\' && i + 3 < b.len())
+                    .then(|| std::str::from_utf8(&b[i + 1..i + 4]).ok())
+                    .flatten()
+                    .and_then(|o| u8::from_str_radix(o, 8).ok());
+                match octal {
+                    Some(c) => {
+                        out.push(c);
+                        i += 4;
+                    }
+                    None => {
+                        out.push(b[i]);
+                        i += 1;
+                    }
+                }
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        })
+        .collect()
 }
 
 /// Un sitio donde guardar la copia.
@@ -246,7 +281,7 @@ pub fn prepare_destination(dest: &Destination, s: &mut Session) -> Result<PathBu
                 .unwrap_or_else(|| "destino".into());
             let mnt = PathBuf::from(RUN_DIR).join("destino").join(name);
             std::fs::create_dir_all(&mnt)?;
-            if !is_mountpoint(s, &mnt) {
+            if !is_mountpoint(&mnt) {
                 s.run(Cmd::new("mount").arg(&dest.device).arg(&mnt))
                     .context("no se pudo montar el destino")?;
             }
@@ -929,6 +964,19 @@ mod tests {
             .map(|s| s.path.as_str())
             .collect();
         assert_eq!(chosen, ["@", "@home", "my dir with spaces"]);
+    }
+
+    #[test]
+    fn mount_points_come_from_mountinfo() {
+        let info = "23 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n\
+                    88 23 8:17 / /run/partshield/destino/sdc1 rw - fuseblk /dev/sdc1 rw\n\
+                    90 23 8:33 / /mnt/Mi\\040disco rw - ext4 /dev/sdd1 rw\n";
+        assert_eq!(
+            mount_points(info),
+            ["/", "/run/partshield/destino/sdc1", "/mnt/Mi disco"]
+        );
+        assert!(is_mountpoint(Path::new("/proc")));
+        assert!(!is_mountpoint(Path::new("/proc/self")));
     }
 
     #[test]

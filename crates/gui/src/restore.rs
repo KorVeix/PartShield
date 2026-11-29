@@ -392,7 +392,7 @@ pub fn find_sets(disks: &[Disk]) -> Vec<FoundSet> {
                     if std::fs::create_dir_all(&mnt).is_err() {
                         continue;
                     }
-                    if !is_mountpoint(&mut s, &mnt)
+                    if !is_mountpoint(&mnt)
                         && s.run(Cmd::new("mount").arg("-o").arg("ro").arg(&v.path).arg(&mnt))
                             .is_err()
                     {

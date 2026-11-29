@@ -49,11 +49,32 @@ fn disk_name(set: &restore::BackupSet) -> String {
 
 pub fn restore_page(app: &adw::Application, nav: &adw::NavigationView) -> adw::NavigationPage {
     let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(&header(app));
+    let head = header(app);
+    let refresh = gtk::Button::builder()
+        .child(
+            &adw::ButtonContent::builder()
+                .icon_name("view-refresh-symbolic")
+                .label("Actualizar discos")
+                .build(),
+        )
+        .tooltip_text("Vuelve a buscar copias: úsalo tras conectar un disco")
+        .build();
+    head.pack_start(&refresh);
+    toolbar.add_top_bar(&head);
     let page = adw::NavigationPage::builder()
         .title("Restaurar")
         .child(&toolbar)
         .build();
+    search(app, nav, &toolbar);
+    {
+        let (app, nav, toolbar) = (app.clone(), nav.clone(), toolbar.clone());
+        refresh.connect_clicked(move |_| search(&app, &nav, &toolbar));
+    }
+    page
+}
+
+/// Busca copias en los discos conectados y las lista en `toolbar`.
+fn search(app: &adw::Application, nav: &adw::NavigationView, toolbar: &adw::ToolbarView) {
     let spinner = gtk::Spinner::new();
     spinner.start();
     spinner.set_size_request(32, 32);
@@ -64,7 +85,6 @@ pub fn restore_page(app: &adw::Application, nav: &adw::NavigationView) -> adw::N
             .child(&spinner)
             .build(),
     ));
-
     let (tb, app, nav) = (toolbar.clone(), app.clone(), nav.clone());
     glib::spawn_future_local(async move {
         let res = gio::spawn_blocking(|| {
@@ -81,7 +101,6 @@ pub fn restore_page(app: &adw::Application, nav: &adw::NavigationView) -> adw::N
         };
         tb.set_content(Some(&w));
     });
-    page
 }
 
 fn sets_view(
@@ -95,9 +114,9 @@ fn sets_view(
             .icon_name("drive-removable-media-symbolic")
             .title("No he encontrado copias")
             .description(
-                "Conecta el disco donde las guardaste (carpeta partshield-copias) y vuelve a \
-                 entrar en «Restaurar».\nLas copias hechas con versiones anteriores, o de \
-                 particiones sueltas, se restauran desde la consola: partshield restore.",
+                "Conecta el disco donde las guardaste (carpeta partshield-copias) y pulsa \
+                 «Actualizar discos», arriba.\nLas copias de particiones sueltas se \
+                 restauran desde la consola: partshield restore.",
             )
             .build()
             .upcast();
