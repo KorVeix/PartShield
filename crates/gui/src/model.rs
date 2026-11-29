@@ -1566,7 +1566,10 @@ mod tests {
         for ev in rx.try_iter() {
             if let PlanEvent::Done(i, r) = ev {
                 let verdict = match r.as_ref() {
-                    Ok((rep, _)) => format!("{:?}", rep.verdict()),
+                    Ok((rep, _)) => match &rep.error {
+                        Some(e) => format!("la copia falló: {e}"),
+                        None => format!("{:?}", rep.verdict()),
+                    },
                     Err(e) => format!("error: {e}"),
                 };
                 println!("copia por particiones, parte {}: {verdict}", i + 1);
@@ -1589,7 +1592,11 @@ mod tests {
             },
         );
         match &image {
-            Ok((rep, _)) => println!("copia en un archivo: {:?}", rep.verdict()),
+            Ok((rep, _)) => println!(
+                "copia en un archivo: {:?} {}",
+                rep.verdict(),
+                rep.error.as_deref().unwrap_or("")
+            ),
             Err(e) => println!("copia en un archivo: error: {e:#}"),
         }
         let forget = "rm -f /run/blkid/blkid.tab /run/blkid/blkid.tab.old";
