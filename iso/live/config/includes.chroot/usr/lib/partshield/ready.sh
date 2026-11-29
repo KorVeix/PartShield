@@ -18,7 +18,12 @@ pc=$(partclone.btrfs --version 2>&1 | grep -o 'v[0-9.]*' | head -1)
 # El usuario del live lo crea live-config (con user-setup) al arrancar.
 user=FALTA
 id -u partshield >/dev/null 2>&1 && user=ok
-# El sistema cargado en memoria (toram): el USB de arranque ya no hace falta.
+# De dónde se lee el sistema: con toram, live-boot copia el medio a un tmpfs
+# y lo deja en /run/live/medium; sin él, ahí está montado el USB. toram=1
+# solo si lo montado es memoria, no un dispositivo: entonces el USB de
+# arranque ya no hace falta. Se anuncia también lo que hay, tal cual.
+medio=$(findmnt -n -o SOURCE,FSTYPE /run/live/medium 2>/dev/null | tr -s ' ' ':')
+[ -n "$medio" ] || medio=sin-montar
 toram=0
-grep -qw toram /proc/cmdline && ! findmnt -n /run/live/medium >/dev/null 2>&1 && toram=1
-say "PARTSHIELD_READY version=$ver kernel=$(uname -r) secureboot=$sb btrfs-progs=$btrfs partclone=$pc user=$user toram=$toram"
+case $medio in *:tmpfs) toram=1 ;; esac
+say "PARTSHIELD_READY version=$ver kernel=$(uname -r) secureboot=$sb btrfs-progs=$btrfs partclone=$pc user=$user toram=$toram medio=$medio"
