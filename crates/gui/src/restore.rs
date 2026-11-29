@@ -341,8 +341,17 @@ impl FoundSet {
         if self.set.table.is_none() {
             return Some("no se copió el disco entero: falta la tabla de particiones".into());
         }
-        if let Some(p) = self.set.parts.iter().find(|p| p.report.is_none()) {
-            return Some(format!("la copia de «{}» falló", p.title));
+        // Una copia que falló puede haber dejado informe, pero sin datos.
+        if let Some(p) = self
+            .set
+            .parts
+            .iter()
+            .find(|p| p.report.is_none() || p.error.is_some())
+        {
+            return Some(match &p.error {
+                Some(e) => format!("la copia de «{}» falló: {e}", p.title),
+                None => format!("la copia de «{}» falló", p.title),
+            });
         }
         if let Some(p) = self.set.parts.iter().find(|p| p.index.is_none()) {
             return Some(format!("«{}» no es una partición de la tabla", p.title));
@@ -1208,6 +1217,53 @@ mod tests {
             Some(("nvme0n1".into(), "2026-11-27T22:15:00".into()))
         );
         assert_eq!(table_stamp("otra-cosa.sfdisk"), None);
+    }
+
+    /// Una parte cuya copia falló deja informe con el error pero sin datos:
+    /// la copia no se ofrece para restaurar, y se dice por qué.
+    #[test]
+    fn a_set_with_a_failed_part_is_not_restorable() {
+        let part = |error: Option<&str>| SetPart {
+            index: Some(0),
+            device: "/dev/sda1".into(),
+            title: "Arranque (EFI) · 200 MiB".into(),
+            size: 1,
+            fstype: None,
+            report: Some("sda1.report.json".into()),
+            verdict: if error.is_some() {
+                SetVerdict::Invalid
+            } else {
+                SetVerdict::Valid
+            },
+            error: error.map(str::to_string),
+            default_subvolume: None,
+        };
+        let found = |p: SetPart| FoundSet {
+            set: BackupSet {
+                version: 1,
+                created: "2026-11-29T12:00:00+01:00".into(),
+                disk: SetDisk {
+                    path: "/dev/sda".into(),
+                    model: None,
+                    serial: None,
+                    size: 1,
+                },
+                table: Some("sda.sfdisk".into()),
+                parts: vec![p],
+            },
+            source: Source::SetFile,
+            dir: PathBuf::from("/x"),
+            on_disk: PathBuf::from("/dev/sdb"),
+            min_size: 1,
+        };
+        assert_eq!(found(part(None)).not_restorable(), None);
+        let why = found(part(Some("error de lectura")))
+            .not_restorable()
+            .unwrap();
+        assert!(
+            why.contains("Arranque (EFI)") && why.contains("error de lectura"),
+            "{why}"
+        );
     }
 
     #[test]
