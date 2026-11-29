@@ -67,9 +67,8 @@ pub fn home_page(app: &adw::Application, nav: &adw::NavigationView) -> adw::Navi
     let restore = action_card(
         "document-revert-symbolic",
         "Restaurar",
-        "Muy pronto. De momento, desde la consola: partshield restore",
+        "Devuelve un disco a como estaba al hacer la copia",
     );
-    restore.set_sensitive(false);
     let cards = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(18)
@@ -109,6 +108,10 @@ pub fn home_page(app: &adw::Application, nav: &adw::NavigationView) -> adw::Navi
                 nav.push(&copy_page(&app, &nav));
             }
         });
+    }
+    {
+        let (app, nav) = (app.clone(), nav.clone());
+        restore.connect_clicked(move |_| nav.push(&crate::restore_ui::restore_page(&app, &nav)));
     }
     adw::NavigationPage::builder()
         .title("PartShield")
@@ -258,7 +261,33 @@ impl Form {
 
 pub fn copy_page(app: &adw::Application, nav: &adw::NavigationView) -> adw::NavigationPage {
     let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(&header(app));
+    let head = header(app);
+    // Vuelve a leer los discos sin salir de la pantalla: para un disco
+    // externo que se conecta después de entrar.
+    let refresh = gtk::Button::builder()
+        .child(
+            &adw::ButtonContent::builder()
+                .icon_name("view-refresh-symbolic")
+                .label("Actualizar discos")
+                .build(),
+        )
+        .tooltip_text("Vuelve a buscar discos: úsalo tras conectar uno")
+        .build();
+    head.pack_start(&refresh);
+    toolbar.add_top_bar(&head);
+    toolbar.set_content(Some(&copy_content(app, nav)));
+    {
+        let (toolbar, app, nav) = (toolbar.clone(), app.clone(), nav.clone());
+        refresh.connect_clicked(move |_| toolbar.set_content(Some(&copy_content(&app, &nav))));
+    }
+    adw::NavigationPage::builder()
+        .title("Hacer copia")
+        .child(&toolbar)
+        .build()
+}
+
+/// El contenido de «Hacer copia», con los discos que hay ahora mismo.
+fn copy_content(app: &adw::Application, nav: &adw::NavigationView) -> gtk::Widget {
     let page = adw::PreferencesPage::new();
     let form = Rc::new(RefCell::new(Form::default()));
 
@@ -295,11 +324,7 @@ pub fn copy_page(app: &adw::Application, nav: &adw::NavigationView) -> adw::Navi
     let disks = match model::list_disks() {
         Ok((d, _)) => d,
         Err(e) => {
-            toolbar.set_content(Some(&error_status(
-                "No se pudieron leer los discos",
-                &format!("{e:#}"),
-            )));
-            return nav_page(&toolbar);
+            return error_status("No se pudieron leer los discos", &format!("{e:#}"));
         }
     };
     let loops = std::env::var_os("PARTSHIELD_SANDBOX").is_some();
@@ -319,7 +344,7 @@ pub fn copy_page(app: &adw::Application, nav: &adw::NavigationView) -> adw::Navi
     if shown.is_empty() {
         what.add(&plain_row(
             "No hay discos que copiar",
-            "Solo se ve el USB de PartShield. Conecta el disco y vuelve a entrar.",
+            "Solo se ve el USB de PartShield. Conecta el disco y pulsa «Actualizar discos».",
         ));
     }
     let updating = Rc::new(Cell::new(false));
@@ -336,25 +361,20 @@ pub fn copy_page(app: &adw::Application, nav: &adw::NavigationView) -> adw::Navi
             let Some(dest) = f.dest().cloned() else {
                 return;
             };
-            let whole: Vec<PathBuf> = f
-                .picks
-                .iter()
-                .filter(|p| p.whole() && p.disk.volumes.iter().any(|v| v.path != p.disk.path))
-                .map(|p| p.disk.path.clone())
-                .collect();
-            nav.push(&progress_page(&app, &nav, f.items(), whole, dest));
+            // Cada parte, situada en la tabla de su disco, y cada disco:
+            // con eso se escribe el conjunto que luego lista «Restaurar».
+            let mut items = Vec::new();
+            let mut disks = Vec::new();
+            for p in f.picks.iter().filter(|p| p.chosen().next().is_some()) {
+                let partitioned = p.disk.volumes.iter().any(|v| v.path != p.disk.path);
+                disks.push(model::PlanDisk::new(&p.disk, p.whole() && partitioned));
+                items.extend(p.chosen().map(|v| PlanItem::new(v).on_disk(&p.disk.path)));
+            }
+            nav.push(&progress_page(&app, &nav, items, disks, dest));
         });
     }
 
-    toolbar.set_content(Some(&page));
-    nav_page(&toolbar)
-}
-
-fn nav_page(toolbar: &adw::ToolbarView) -> adw::NavigationPage {
-    adw::NavigationPage::builder()
-        .title("Hacer copia")
-        .child(toolbar)
-        .build()
+    page.upcast()
 }
 
 fn step_group(n: &str, title: &str, text: &str) -> adw::PreferencesGroup {
@@ -550,8 +570,8 @@ fn refresh_form(
         } else if dests.is_empty() {
             let row = plain_row(
                 "No hay dónde guardarla",
-                "Conecta un disco USB con espacio libre (ext4, Btrfs, exFAT, NTFS…) y vuelve \
-                 a entrar en «Hacer copia». Para prepararlo, usa GParted en Herramientas.",
+                "Conecta un disco USB con espacio libre (ext4, Btrfs, exFAT, NTFS…) y pulsa \
+                 «Actualizar discos», arriba.",
             );
             row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
             dest.add(&row);
@@ -625,7 +645,7 @@ fn progress_page(
     app: &adw::Application,
     nav: &adw::NavigationView,
     items: Vec<PlanItem>,
-    whole: Vec<PathBuf>,
+    disks: Vec<model::PlanDisk>,
     dest: Destination,
 ) -> adw::NavigationPage {
     let toolbar = adw::ToolbarView::new();
@@ -722,11 +742,14 @@ fn progress_page(
                         let adj = scroll.vadjustment();
                         adj.set_value(adj.upper());
                     }
-                    PlanEvent::Done(i, r) => {
-                        results.borrow_mut()[i] = Some(*r);
-                        finished = i + 1 == n;
-                    }
+                    PlanEvent::Done(i, r) => results.borrow_mut()[i] = Some(*r),
                     PlanEvent::Table(r) => tables.borrow_mut().push(r),
+                    // Un conjunto que no se pudo escribir se enseña con las tablas.
+                    PlanEvent::Set(Ok(_)) => {}
+                    PlanEvent::Set(Err(e)) => tables.borrow_mut().push(Err(format!(
+                        "no se pudo escribir el conjunto de copia: {e}"
+                    ))),
+                    PlanEvent::Finished => finished = true,
                 }
             }
             let i = current.get();
@@ -768,7 +791,7 @@ fn progress_page(
             }
         });
     }
-    gio::spawn_blocking(move || model::run_plan(&items, &whole, &dest, tx));
+    gio::spawn_blocking(move || model::run_plan(&items, &disks, &dest, tx));
     page
 }
 

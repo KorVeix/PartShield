@@ -33,7 +33,9 @@
 > **Alfa.** No uses todavía PartShield como única copia. Antes de copiar una
 > partición NTFS, apaga Windows del todo (`shutdown /s /t 0`): la hibernación
 > y el inicio rápido dejan el NTFS sin cerrar, y PartShield no dará esa copia
-> por comprobada.
+> por comprobada. La barra de progreso avanza por particiones, no por bytes:
+> durante una copia grande se queda quieta mucho rato mientras PartShield
+> trabaja.
 
 **Qué hace hoy**
 
@@ -44,11 +46,17 @@
   entero se comprueba partición a partición.
 - Avisa de un NTFS sin cerrar y de BitLocker antes de copiar, y nunca da esas
   copias por comprobadas.
-- Restaura desde la línea de órdenes (`partshield restore`, `restore-layout`).
+- Restaura un disco entero desde la interfaz: eliges la copia, eliges el
+  disco y confirmas con su modelo y número de serie. Vale para una copia
+  hecha por particiones y para un disco entero en un solo archivo, también
+  sobre un disco mayor, y sobre uno menor si la última partición es un Btrfs
+  cuyos datos caben.
+- Restaura particiones y subvolúmenes sueltos desde la línea de órdenes
+  (`partshield restore`, `restore-layout`).
 
 **Qué no hace todavía**
 
-- **Restaurar desde la interfaz.** Solo se restaura por línea de órdenes.
+- **Progreso real.** Aún no hay porcentaje por bytes ni tiempo restante.
 - **Imágenes de bloques usados.** La copia sector a sector copia también el
   espacio libre: un NTFS medio vacío tarda lo mismo que uno lleno.
 - **Desbloquear LUKS.** Una partición cifrada se copia tal cual, cifrada, y

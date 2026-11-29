@@ -23,9 +23,11 @@ para el código y los tests automáticos.
 - Un disco entero en raw es **un solo archivo** (`.zst`). La verificación
   entra en cada partición de la imagen (fsck y montaje): puede salir 🟢. Si
   hay una partición cifrada o un NTFS sin cerrar, sale 🟡. C11 lo comprueba.
-- Restaurar un disco entero copiado por particiones no es una sola acción:
-  tabla y ESP con `restore-layout`, NTFS en raw y Btrfs con `mkfs.btrfs`,
-  `restore` y UUID. La restauración desde la GUI está pendiente.
+- Restaurar es una sola acción desde la interfaz: «Restaurar», elegir la
+  copia, elegir el disco y confirmar tecleando el final de su número de
+  serie. Vale para la copia por particiones (C6) y para el disco en un solo
+  archivo (C11). Probado con loops y arrancando en QEMU un Debian con EFI y
+  Btrfs restaurado; con Windows no se ha podido probar: C10 y C12.
 
 ## Preparación
 
@@ -51,9 +53,9 @@ para el código y los tests automáticos.
 | C7 | Btrfs incremental (`--parent`) tras cambiar archivos | 🟢 | La cadena se verifica |
 | C8 | Corromper 1 byte de un stream y ejecutar `verify` | 🔴 | Lo detecta |
 | C9 | Desenchufar el destino a mitad de copia | 🔴 | No queda un informe «válido» a medias |
-| C10 | Restaurar por particiones (C6) sobre el SSD borrado | Arrancan los dos | Windows y CachyOS arrancan, están los testigos y no se pide la clave de BitLocker |
+| C10 | Restaurar por particiones (C6) desde la interfaz, sobre el SSD borrado | Arrancan los dos | Windows y CachyOS arrancan, están los testigos y no se pide la clave de BitLocker |
 | C11 | Disco entero en un solo archivo (raw) | 🟢 (🟡 con BitLocker) | Idéntica bit a bit, y fsck y montaje de cada partición |
-| C12 | Restaurar C11 sobre el SSD borrado | Arrancan los dos | Igual que C10 |
+| C12 | Restaurar C11 desde la interfaz, sobre el SSD borrado | Arrancan los dos | Igual que C10 |
 
 Orden: P1–P3, C1, C2, C5, C11, C6, C7, C8, C9 y al final C12 y C10, que
 borran el SSD.
@@ -81,7 +83,7 @@ sudo partshield verify --report /mnt/usb/t480/XXXX.report.json
 # C11: disco entero en un solo archivo
 sudo partshield backup --mode raw /dev/nvme0n1 --dest /mnt/usb/t480
 
-# C12: devolverlo al SSD
+# C10 y C12: desde la interfaz, «Restaurar». Por consola, C12 sería:
 sudo partshield restore --report /mnt/usb/t480/XXXX.report.json --to /dev/nvme0n1
 ```
 
@@ -89,4 +91,5 @@ sudo partshield restore --report /mnt/usb/t480/XXXX.report.json --to /dev/nvme0n
 
 | # | Fecha | ISO | Resultado | Notas |
 | --- | --- | --- | --- | --- |
-| | | | | |
+| C1 | 2026-11-27 | 20261127 | 🟢 | ESP FAT32 de 200 MiB dentro de C6: `fsck.vfat`, montaje, idéntica bit a bit y muestra. 4 s. |
+| C6 | 2026-11-27 | 20261127 | 🔴 incidencia | Disco entero desde la GUI a un disco NTFS por USB-C. La ESP, 🟢. El NTFS de 116 GiB se copió, se restauró y salió idéntico bit a bit (52 min), pero «estructura» y «montaje» fallaron: `losetup` murió al lanzarse y después los programas del sistema daban error de entrada/salida, así que las tres partes restantes no se copiaron. No falló la copia sino la lectura del sistema desde el USB. Arreglos: el sistema se carga en memoria al arrancar (`toram`), el montaje del destino se comprueba sin lanzar programas, y el error explica la causa. Pendiente de repetir. |

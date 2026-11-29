@@ -62,13 +62,20 @@ impl Volume {
             .any(|m| m.starts_with("/run/live/rootfs") || m.starts_with("/lib/live/mount/rootfs"))
     }
 
-    /// El USB desde el que arrancó la ISO.
+    /// El USB desde el que arrancó la ISO: montado como medio del live o,
+    /// si el sistema se cargó en memoria (`toram`) y ya no está montado,
+    /// reconocible por su etiqueta de volumen.
     pub fn is_live_medium(&self) -> bool {
         self.mountpoints
             .iter()
             .any(|m| m == "/run/live/medium" || m == "/lib/live/mount/medium")
+            || (self.fstype.as_deref() == Some("iso9660")
+                && self.label.as_deref() == Some(LIVE_LABEL))
     }
 }
+
+/// Etiqueta de volumen de la ISO de PartShield (`--iso-volume`).
+pub const LIVE_LABEL: &str = "PARTSHIELD";
 
 pub const LSBLK_COLUMNS: &str =
     "NAME,PATH,TYPE,SIZE,FSTYPE,LABEL,UUID,PARTTYPE,MODEL,SERIAL,TRAN,RM,MOUNTPOINTS";
@@ -252,6 +259,19 @@ pub fn human_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Con el sistema en memoria (`toram`) el USB de arranque ya no está
+    /// montado: se reconoce por su etiqueta y no se ofrece para nada.
+    #[test]
+    fn live_usb_is_recognised_by_label_when_not_mounted() {
+        let json = r#"{"blockdevices":[
+          {"name":"sda","path":"/dev/sda","type":"disk","size":31029460992,"fstype":"iso9660","label":"PARTSHIELD","uuid":null,"model":"Ultra","serial":"4C53","tran":"usb","rm":true,"mountpoints":[null]},
+          {"name":"sdb","path":"/dev/sdb","type":"disk","size":31029460992,"fstype":"iso9660","label":"OTRA_ISO","uuid":null,"model":"Ultra","serial":"4C54","tran":"usb","rm":true,"mountpoints":[null]}
+        ]}"#;
+        let disks = parse(json).unwrap();
+        assert!(disks[0].volumes.iter().any(Volume::is_live_medium));
+        assert!(!disks[1].volumes.iter().any(Volume::is_live_medium));
+    }
 
     /// Portátil con NVMe (EFI + Btrfs en LUKS), NVMe extra vacío, USB de
     /// arranque de la ISO, zram y un loop sin archivo.

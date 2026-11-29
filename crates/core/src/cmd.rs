@@ -197,8 +197,8 @@ impl Session {
         let out = self.run_unchecked(&cmd)?;
         if !out.success {
             bail!(
-                "`{cmd}` falló (código {:?}): {}",
-                out.code,
+                "`{cmd}` falló ({}): {}",
+                exit_reason(out.code, out.signal),
                 out.stderr.trim()
             );
         }
@@ -212,11 +212,12 @@ impl Session {
             .command()
             .stdin(Stdio::null())
             .output()
-            .with_context(|| format!("no se pudo ejecutar `{cmd}`"))?;
+            .map_err(|e| spawn_error(&cmd.to_string(), e))?;
         self.record(cmd, out.status.code(), start);
         Ok(Output {
             success: out.status.success(),
             code: out.status.code(),
+            signal: std::os::unix::process::ExitStatusExt::signal(&out.status),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
@@ -271,8 +272,11 @@ impl Session {
         if !status.success() {
             let stderr = String::from_utf8_lossy(&stderr);
             bail!(
-                "`{cmd}` falló (código {:?}): {}",
-                status.code(),
+                "`{cmd}` falló ({}): {}",
+                exit_reason(
+                    status.code(),
+                    std::os::unix::process::ExitStatusExt::signal(&status)
+                ),
                 stderr.trim()
             );
         }
@@ -298,13 +302,43 @@ fn spawn(cmd: &Cmd, stdin: Stdio, stdout: Stdio) -> Result<Child> {
         .stdout(stdout)
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("no se pudo ejecutar `{cmd}`"))
+        .map_err(|e| spawn_error(&cmd.to_string(), e))
+}
+
+/// Aviso cuando lo que falla no es el comando sino poder leerlo: el
+/// sistema de PartShield vive en el USB de arranque.
+const UNREADABLE_SYSTEM: &str = "el sistema de PartShield no se puede leer: el USB de arranque \
+    falla o se ha soltado, o un disco USB ha tumbado el bus. Reinicia desde el USB y, si \
+    se repite, cambia de puerto o de disco";
+
+/// Por qué terminó mal un comando: su código de salida o la señal que lo
+/// mató. Un programa que muere por una señal al lanzarse suele ser que no
+/// se pudo leer del disco.
+pub fn exit_reason(code: Option<i32>, signal: Option<i32>) -> String {
+    match (code, signal) {
+        (Some(c), _) => format!("código Some({c})"),
+        (None, Some(sig)) => format!("lo mató la señal {sig}; {UNREADABLE_SYSTEM}"),
+        (None, None) => "terminó sin código de salida".into(),
+    }
+}
+
+/// Error al lanzar un comando; con un error de entrada/salida, explica que
+/// el propio sistema no se puede leer.
+fn spawn_error(cmd: &str, e: std::io::Error) -> anyhow::Error {
+    const EIO: i32 = 5;
+    if e.raw_os_error() == Some(EIO) {
+        anyhow::anyhow!("no se pudo ejecutar `{cmd}`: {e}. Parece que {UNREADABLE_SYSTEM}")
+    } else {
+        anyhow::Error::new(e).context(format!("no se pudo ejecutar `{cmd}`"))
+    }
 }
 
 #[derive(Debug)]
 pub struct Output {
     pub success: bool,
     pub code: Option<i32>,
+    /// Señal que mató al proceso, si no terminó por sí mismo.
+    pub signal: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -312,6 +346,23 @@ pub struct Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failures_that_mean_the_system_is_unreadable_say_so() {
+        assert_eq!(exit_reason(Some(1), None), "código Some(1)");
+        let killed = exit_reason(None, Some(7));
+        assert!(
+            killed.contains("señal 7") && killed.contains("USB de arranque"),
+            "{killed}"
+        );
+        let eio = spawn_error(
+            "btrfs subvolume list /x",
+            std::io::Error::from_raw_os_error(5),
+        );
+        assert!(format!("{eio:#}").contains("no se puede leer"), "{eio:#}");
+        let missing = spawn_error("nada", std::io::Error::from_raw_os_error(2));
+        assert!(!format!("{missing:#}").contains("USB"), "{missing:#}");
+    }
 
     #[test]
     fn sandbox_spots_real_devices_only() {

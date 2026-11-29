@@ -3,6 +3,11 @@
 # Lo ejecuta `lb config`; las réplicas llegan por el entorno desde build-iso.sh.
 set -e
 
+# `toram`: el sistema se carga entero en memoria al arrancar (unos 900 MB).
+# Una copia dura horas; así, si el USB de arranque falla o se suelta, los
+# programas de PartShield siguen ahí. La segunda entrada del menú arranca
+# sin ello, para equipos con poca memoria.
+
 lb config noauto \
     --mode debian \
     --distribution trixie \
@@ -27,6 +32,7 @@ lb config noauto \
     --iso-application "PartShield" \
     --iso-publisher "PartShield; https://partshield.io" \
     --iso-volume "PARTSHIELD" \
-    --bootappend-live "boot=live components username=partshield hostname=partshield locales=es_ES.UTF-8 keyboard-layouts=es console=ttyS0,115200n8 console=tty0" \
+    --bootappend-live "boot=live components toram username=partshield hostname=partshield locales=es_ES.UTF-8 keyboard-layouts=es console=ttyS0,115200n8 console=tty0" \
+    --bootappend-live-failsafe "boot=live components username=partshield hostname=partshield locales=es_ES.UTF-8 keyboard-layouts=es console=ttyS0,115200n8 console=tty0" \
     --cache-packages true \
     "${@}"

@@ -11,7 +11,9 @@ use partshield_core::detect::superblock::SuperblockCopies;
 use partshield_core::detect::SuperblockExt;
 use partshield_core::detect::{block_stack, read_all_copies};
 use partshield_core::send::multi::SubvolSpec;
-use partshield_core::types::{Assessment, BlockStack, HashAlgo, Mode, Report, Superblock};
+use partshield_core::types::{Assessment, BlockStack, HashAlgo, Mode, Report, Superblock, Verdict};
+
+use crate::restore::{BackupSet, SetDisk, SetPart, SetVerdict};
 use partshield_core::{backup, backup_raw, partclone_version, BackupOptions, RawOptions};
 
 pub fn list_disks() -> Result<(Vec<Disk>, Vec<CommandRecord>)> {
@@ -72,7 +74,7 @@ pub fn detect(device: &Path) -> Result<DetectInfo> {
 // ------------------------------------------------------------------ copia
 
 /// Dónde monta PartShield lo que necesita, fuera de la vista del usuario.
-const RUN_DIR: &str = "/run/partshield";
+pub(crate) const RUN_DIR: &str = "/run/partshield";
 
 /// Un subvolumen de `btrfs subvolume list`.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,7 +136,7 @@ pub fn mount_source(device: &Path, fsid: &str) -> Result<SourceMount> {
     let mut s = Session::new(false);
     let mnt = PathBuf::from(RUN_DIR).join("origen").join(fsid);
     std::fs::create_dir_all(&mnt)?;
-    if !is_mountpoint(&mut s, &mnt) {
+    if !is_mountpoint(&mnt) {
         s.run(
             Cmd::new("mount")
                 .arg("-t")
@@ -153,10 +155,45 @@ pub fn mount_source(device: &Path, fsid: &str) -> Result<SourceMount> {
     })
 }
 
-fn is_mountpoint(s: &mut Session, path: &Path) -> bool {
-    s.run_unchecked(&Cmd::new("mountpoint").arg("-q").arg(path))
-        .map(|o| o.success)
-        .unwrap_or(false)
+/// Si `path` es un punto de montaje, leyendo /proc/self/mountinfo: sin
+/// lanzar ningún programa. Antes se usaba `mountpoint`, y no poder
+/// ejecutarlo contaba como «no está montado».
+pub(crate) fn is_mountpoint(path: &Path) -> bool {
+    let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    mount_points(&info).iter().any(|m| Path::new(m) == path)
+}
+
+/// Puntos de montaje de un /proc/self/mountinfo (quinto campo, con los
+/// espacios y demás escritos en octal: `\040`).
+fn mount_points(info: &str) -> Vec<String> {
+    info.lines()
+        .filter_map(|l| l.split(' ').nth(4))
+        .map(|m| {
+            let mut out = Vec::new();
+            let b = m.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                let octal = (b[i] == b'\\' && i + 3 < b.len())
+                    .then(|| std::str::from_utf8(&b[i + 1..i + 4]).ok())
+                    .flatten()
+                    .and_then(|o| u8::from_str_radix(o, 8).ok());
+                match octal {
+                    Some(c) => {
+                        out.push(c);
+                        i += 4;
+                    }
+                    None => {
+                        out.push(b[i]);
+                        i += 1;
+                    }
+                }
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        })
+        .collect()
 }
 
 /// Un sitio donde guardar la copia.
@@ -186,7 +223,8 @@ impl Destination {
 }
 
 /// Sistemas de archivos en los que se puede escribir una copia.
-const DEST_FSTYPES: [&str; 7] = ["btrfs", "ext4", "ext3", "xfs", "exfat", "vfat", "ntfs"];
+pub(crate) const DEST_FSTYPES: [&str; 7] =
+    ["btrfs", "ext4", "ext3", "xfs", "exfat", "vfat", "ntfs"];
 
 /// Volúmenes de otros discos donde guardar la copia: nunca un disco de
 /// origen ni el USB de arranque.
@@ -243,14 +281,14 @@ pub fn prepare_destination(dest: &Destination, s: &mut Session) -> Result<PathBu
                 .unwrap_or_else(|| "destino".into());
             let mnt = PathBuf::from(RUN_DIR).join("destino").join(name);
             std::fs::create_dir_all(&mnt)?;
-            if !is_mountpoint(s, &mnt) {
+            if !is_mountpoint(&mnt) {
                 s.run(Cmd::new("mount").arg(&dest.device).arg(&mnt))
                     .context("no se pudo montar el destino")?;
             }
             mnt
         }
     };
-    Ok(root.join("partshield-copias"))
+    Ok(root.join(crate::restore::COPIES_DIR))
 }
 
 /// Bytes libres en `path` (o en el primer antecesor que exista).
@@ -463,6 +501,12 @@ pub struct PlanItem {
     pub title: String,
     pub device: PathBuf,
     pub btrfs: bool,
+    pub size: u64,
+    pub fstype: Option<String>,
+    /// Disco al que pertenece y posición en su tabla de particiones; los
+    /// rellena la interfaz para escribir el conjunto de copia.
+    pub disk: Option<PathBuf>,
+    pub index: Option<usize>,
 }
 
 impl PlanItem {
@@ -471,7 +515,18 @@ impl PlanItem {
             title: format!("{} · {}", volume_title(v), devices::human_size(v.size)),
             device: v.path.clone(),
             btrfs: v.is_btrfs(),
+            size: v.size,
+            fstype: v.fstype.clone(),
+            disk: None,
+            index: None,
         }
+    }
+
+    /// La misma parte, situada en la tabla de particiones de `disk`.
+    pub fn on_disk(mut self, disk: &Path) -> Self {
+        self.index = crate::restore::table_index(disk, &self.device);
+        self.disk = Some(disk.to_path_buf());
+        self
     }
 
     /// Lo que puede ocupar la copia, antes de comprimir: lo usado en un
@@ -586,21 +641,57 @@ pub enum PlanEvent {
     Done(usize, Box<PartResult>),
     /// Tabla de particiones guardada (o por qué no).
     Table(Result<PathBuf, String>),
+    /// Conjunto de copia escrito (o por qué no).
+    Set(Result<PathBuf, String>),
+    /// No queda nada por hacer.
+    Finished,
+}
+
+/// Un disco del que se copia algo, para su conjunto de copia.
+#[derive(Debug, Clone)]
+pub struct PlanDisk {
+    pub path: PathBuf,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    pub size: u64,
+    /// Se copia entero: se guarda también su tabla de particiones.
+    pub whole: bool,
+}
+
+impl PlanDisk {
+    pub fn new(d: &Disk, whole: bool) -> Self {
+        Self {
+            path: d.path.clone(),
+            model: d.model.clone(),
+            serial: d.serial.clone(),
+            size: d.size,
+            whole,
+        }
+    }
 }
 
 /// Copia y verifica cada parte, una detrás de otra. Un fallo en una no
-/// para las demás: cada una tiene su propio veredicto. Si se copia el disco
-/// entero, guarda antes su tabla de particiones (`sfdisk --dump`).
+/// para las demás: cada una tiene su propio veredicto. De un disco entero
+/// guarda antes su tabla de particiones (`sfdisk --dump`). Al final escribe
+/// un conjunto de copia por disco: lo que lista «Restaurar».
 pub fn run_plan(
     items: &[PlanItem],
-    whole_disks: &[PathBuf],
+    disks: &[PlanDisk],
     dest: &Destination,
     events: Sender<PlanEvent>,
 ) {
-    for disk in whole_disks {
-        let r = save_partition_table(disk, dest).map_err(|e| format!("{e:#}"));
-        let _ = events.send(PlanEvent::Table(r));
+    let stamp = chrono::Local::now();
+    let mut tables: Vec<Option<PathBuf>> = Vec::new();
+    for disk in disks {
+        if !disk.whole {
+            tables.push(None);
+            continue;
+        }
+        let r = save_partition_table(&disk.path, dest);
+        tables.push(r.as_ref().ok().cloned());
+        let _ = events.send(PlanEvent::Table(r.map_err(|e| format!("{e:#}"))));
     }
+    let mut parts: Vec<Option<SetPart>> = Vec::new();
     for (i, item) in items.iter().enumerate() {
         let _ = events.send(PlanEvent::Part(i));
         let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -612,16 +703,90 @@ pub fn run_plan(
                 }
             })
         };
-        let r = run_item(item, dest, tx).map_err(|e| format!("{e:#}"));
+        let mut default_subvolume = None;
+        let r = run_item(item, dest, tx, &mut default_subvolume).map_err(|e| format!("{e:#}"));
         let _ = fwd.join();
+        parts.push(Some(set_part(item, &r, default_subvolume)));
         let _ = events.send(PlanEvent::Done(i, Box::new(r)));
     }
+    for (disk, table) in disks.iter().zip(tables) {
+        let mine: Vec<SetPart> = items
+            .iter()
+            .zip(parts.iter_mut())
+            .filter(|(it, _)| it.disk.as_deref() == Some(disk.path.as_path()))
+            .filter_map(|(_, p)| p.take())
+            .collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let set = BackupSet {
+            version: 1,
+            created: stamp.to_rfc3339(),
+            disk: SetDisk {
+                path: disk.path.display().to_string(),
+                model: disk.model.clone(),
+                serial: disk.serial.clone(),
+                size: disk.size,
+            },
+            table: table.and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned())),
+            parts: mine,
+        };
+        let r = save_set(&set, &disk.path, dest, &stamp).map_err(|e| format!("{e:#}"));
+        let _ = events.send(PlanEvent::Set(r));
+    }
+    let _ = events.send(PlanEvent::Finished);
+}
+
+fn set_part(item: &PlanItem, r: &PartResult, default_subvolume: Option<String>) -> SetPart {
+    let (report, verdict, error) = match r {
+        Ok((rep, path)) => (
+            path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            match (&rep.error, rep.verdict()) {
+                (Some(_), _) | (_, Verdict::Invalid) => SetVerdict::Invalid,
+                (_, Verdict::Reduced) => SetVerdict::Reduced,
+                (_, Verdict::Valid) => SetVerdict::Valid,
+            },
+            rep.error.clone(),
+        ),
+        Err(e) => (None, SetVerdict::Invalid, Some(e.clone())),
+    };
+    SetPart {
+        index: item.index,
+        device: item.device.display().to_string(),
+        title: item.title.clone(),
+        size: item.size,
+        fstype: item.fstype.clone(),
+        report,
+        verdict,
+        error,
+        default_subvolume,
+    }
+}
+
+fn save_set(
+    set: &BackupSet,
+    disk: &Path,
+    dest: &Destination,
+    stamp: &chrono::DateTime<chrono::Local>,
+) -> Result<PathBuf> {
+    let mut s = Session::new(false);
+    let dir = prepare_destination(dest, &mut s)?;
+    let name = disk
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "disco".into());
+    set.save(&dir, &format!("{name}-{}", stamp.format("%Y%m%d-%H%M%S")))
 }
 
 /// Btrfs por `btrfs send` (solo datos, todos los subvolúmenes que no son
 /// snapshots) si es seguro; si no, y para todo lo demás, imagen sector a
 /// sector, que vale para cualquier contenido y se compara bit a bit.
-fn run_item(item: &PlanItem, dest: &Destination, tx: Sender<String>) -> Result<(Report, PathBuf)> {
+fn run_item(
+    item: &PlanItem,
+    dest: &Destination,
+    tx: Sender<String>,
+    default_subvolume: &mut Option<String>,
+) -> Result<(Report, PathBuf)> {
     let opts = JobOptions {
         dest: dest.clone(),
         zstd_level: 3,
@@ -642,6 +807,7 @@ fn run_item(item: &PlanItem, dest: &Destination, tx: Sender<String>) -> Result<(
         bail!("ningún modo de copia es seguro para este Btrfs; míralo en el modo avanzado");
     }
     let m = mount_source(&item.device, &info.superblock.fsid)?;
+    *default_subvolume = default_subvolume_of(&m.mountpoint);
     let mut subvolumes: Vec<String> = m
         .subvolumes
         .iter()
@@ -660,6 +826,25 @@ fn run_item(item: &PlanItem, dest: &Destination, tx: Sender<String>) -> Result<(
     let r = run_job(&job, &opts, tx);
     let _ = Session::new(false).run_unchecked(&Cmd::new("umount").arg(&m.mountpoint));
     r
+}
+
+/// Ruta del subvolumen por defecto de un Btrfs montado, o `None` si es el
+/// nivel superior: `ID 256 gen 7 top level 5 path @` → `@`.
+fn default_subvolume_of(mount: &Path) -> Option<String> {
+    let out = Session::new(false)
+        .run(
+            Cmd::new("btrfs")
+                .arg("subvolume")
+                .arg("get-default")
+                .arg(mount),
+        )
+        .ok()?;
+    parse_default_subvolume(&out)
+}
+
+fn parse_default_subvolume(out: &str) -> Option<String> {
+    let (_, path) = out.trim().split_once(" path ")?;
+    Some(path.trim().to_string())
 }
 
 fn save_partition_table(disk: &Path, dest: &Destination) -> Result<PathBuf> {
@@ -782,6 +967,19 @@ mod tests {
     }
 
     #[test]
+    fn mount_points_come_from_mountinfo() {
+        let info = "23 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n\
+                    88 23 8:17 / /run/partshield/destino/sdc1 rw - fuseblk /dev/sdc1 rw\n\
+                    90 23 8:33 / /mnt/Mi\\040disco rw - ext4 /dev/sdd1 rw\n";
+        assert_eq!(
+            mount_points(info),
+            ["/", "/run/partshield/destino/sdc1", "/mnt/Mi disco"]
+        );
+        assert!(is_mountpoint(Path::new("/proc")));
+        assert!(!is_mountpoint(Path::new("/proc/self")));
+    }
+
+    #[test]
     fn labels_are_stable_names() {
         assert_eq!(subvol_label("@home"), "@home");
         assert_eq!(subvol_label("@/var/lib"), "@_var_lib");
@@ -796,6 +994,7 @@ mod tests {
             eprintln!("omitida: PARTSHIELD_GUI_E2E=1 y root");
             return;
         }
+        let _one = LOOPS.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("PARTSHIELD_SANDBOX", "1");
         let dir = tempfile::tempdir().unwrap();
         let sh = |c: &str| {
@@ -881,65 +1080,117 @@ mod tests {
         );
     }
 
-    /// Modo sencillo con loops: disco con tabla GPT, una ext4 (imagen sector
-    /// a sector) y un Btrfs (send) → ext4. Necesita root y
-    /// PARTSHIELD_GUI_E2E=1.
+    /// Las pruebas con loops montan bajo /run/partshield con el nombre del
+    /// loop: de una en una, o se pisan al reutilizar el kernel los nombres.
+    static LOOPS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn sh_out(c: &str) -> std::process::Output {
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(c)
+            .output()
+            .unwrap()
+    }
+
+    fn sh(c: &str) -> String {
+        let o = sh_out(c);
+        assert!(
+            o.status.success(),
+            "{c}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    }
+
+    /// (inicio, tamaño, tipo, uuid) de cada partición de una imagen.
+    fn table_of(img: &str) -> Vec<(u64, u64, String, String)> {
+        let v: serde_json::Value = serde_json::from_str(&sh(&format!("sfdisk -J {img}"))).unwrap();
+        v["partitiontable"]["partitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p["start"].as_u64().unwrap(),
+                    p["size"].as_u64().unwrap(),
+                    p["type"].as_str().unwrap().to_string(),
+                    p["uuid"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// Loop sobre la partición `n` de una imagen, por su desplazamiento
+    /// (sin depender de `partscan`).
+    fn part_loop(img: &str, n: usize) -> String {
+        let t = table_of(img);
+        sh(&format!(
+            "losetup -f --show --offset {} --sizelimit {} {img}",
+            t[n].0 * 512,
+            t[n].1 * 512
+        ))
+    }
+
+    fn restore_to(found: &crate::restore::FoundSet, disk: &str) -> Result<Vec<String>, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::restore::run_restore(found, Path::new(disk), tx);
+        rx.try_iter()
+            .find_map(|e| match e {
+                crate::restore::RestoreEvent::Finished(r) => Some(r),
+                _ => None,
+            })
+            .expect("sin evento final")
+    }
+
+    /// Modo sencillo con loops, de punta a punta: copiar un disco con tabla
+    /// GPT, una ext4 (sector a sector) y un Btrfs con @ y @home (send), y
+    /// restaurarlo en discos del mismo tamaño, mayor y menor, con conjunto
+    /// y sin él. Necesita root y PARTSHIELD_GUI_E2E=1.
     #[test]
-    fn whole_disk_plan_end_to_end_on_loops() {
+    fn whole_disk_backup_and_restore_by_partitions_on_loops() {
+        use crate::restore::{sets_in, Source};
         if !nix_root() || std::env::var_os("PARTSHIELD_GUI_E2E").is_none() {
             eprintln!("omitida: PARTSHIELD_GUI_E2E=1 y root");
             return;
         }
+        let _one = LOOPS.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("PARTSHIELD_SANDBOX", "1");
         let dir = tempfile::tempdir().unwrap();
-        let sh = |c: &str| {
-            let o = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(c)
-                .output()
-                .unwrap();
-            assert!(
-                o.status.success(),
-                "{c}: {}",
-                String::from_utf8_lossy(&o.stderr)
-            );
-            String::from_utf8(o.stdout).unwrap().trim().to_string()
-        };
-        let d = dir.path().display();
-        let src = sh(&format!(
-            "truncate -s 600M {d}/src.img && \
-             printf 'label: gpt\\n,64M\\n,\\n' | sfdisk -q {d}/src.img && \
-             losetup -f -P --show {d}/src.img"
+        let d = dir.path().display().to_string();
+        // Imágenes dispersas: el Btrfs ocupa casi 3 GiB de partición pero
+        // solo unos megas de datos, así que cabe en un disco de 2 GiB.
+        sh(&format!(
+            "truncate -s 3G {d}/src.img {d}/igual.img && truncate -s 4G {d}/mayor.img && \
+             truncate -s 2G {d}/menor.img && truncate -s 1G {d}/pequeno.img && \
+             truncate -s 2G {d}/dst.img && \
+             printf 'label: gpt\\n,64M\\n,\\n' | sfdisk -q {d}/src.img"
         ));
-        let dst = sh(&format!(
-            "truncate -s 2G {d}/dst.img && losetup -f --show {d}/dst.img"
-        ));
-        // Si el kernel no crea /dev/loopNpM (sin udev ni tablas GPT, como
-        // en algunas VM), cada partición va a su propio loop con --offset.
-        let part = |n: usize| -> String {
-            let node = format!("{src}p{n}");
-            if Path::new(&node).exists() {
-                return node;
-            }
-            let (start, size) = {
-                let j = sh(&format!("sfdisk -J {d}/src.img"));
-                let v: serde_json::Value = serde_json::from_str(&j).unwrap();
-                let p = &v["partitiontable"]["partitions"][n - 1];
-                (p["start"].as_u64().unwrap(), p["size"].as_u64().unwrap())
-            };
-            sh(&format!(
-                "losetup -f --show --offset {} --sizelimit {} {d}/src.img",
-                start * 512,
-                size * 512
-            ))
+        let src_img = format!("{d}/src.img");
+        let src = sh(&format!("losetup -f --show {src_img}"));
+        let dst = sh(&format!("losetup -f --show {d}/dst.img"));
+        // Con los nodos de partición del kernel (`partx`), los informes
+        // llevan los mismos nombres que la tabla, como en un disco de
+        // verdad. Si el kernel no los crea, loops con --offset.
+        let _ = sh_out(&format!("partx -u {src}"));
+        let real_nodes = Path::new(&format!("{src}p2")).exists();
+        let (p1, p2) = if real_nodes {
+            (format!("{src}p1"), format!("{src}p2"))
+        } else {
+            (part_loop(&src_img, 0), part_loop(&src_img, 1))
         };
-        let (p1, p2) = (part(1), part(2));
         sh(&format!(
             "mkfs.ext4 -q -L arranque {p1} && mkfs.btrfs -q -L linux {p2} && \
              mkfs.ext4 -q -L copias {dst} && \
-             m=$(mktemp -d) && mount {p2} $m && btrfs -q subvolume create $m/@ && \
-             head -c 2M /dev/urandom > $m/@/datos.bin && umount $m"
+             m=$(mktemp -d) && mount {p2} $m && btrfs -q subvolume create $m/@ $m/@home && \
+             mkdir -p $m/@home/ana && echo hola > $m/@home/ana/nota.txt && \
+             head -c 2M /dev/urandom > $m/@/datos.bin && cp $m/@/datos.bin {d}/datos.bin && \
+             umount $m"
         ));
+        let uuid = sh(&format!("blkid -s UUID -o value {p2}"));
+        let p1_hash = sh(&format!("sha256sum < {p1}"));
+        let src_table = table_of(&src_img);
+
+        // ---- copia
         let vol = |path: &str, fstype: &str, size: u64| Volume {
             path: PathBuf::from(path),
             kind: "part".into(),
@@ -951,10 +1202,23 @@ mod tests {
             parttype: None,
             mountpoints: vec![],
         };
+        let located = |v: Volume, index: usize| {
+            let mut it = PlanItem::new(&v);
+            it.disk = Some(PathBuf::from(&src));
+            it.index = Some(index);
+            it
+        };
         let items = [
-            PlanItem::new(&vol(&p1, "ext4", 64 << 20)),
-            PlanItem::new(&vol(&p2, "btrfs", 535 << 20)),
+            located(vol(&p1, "ext4", 64 << 20), 0),
+            located(vol(&p2, "btrfs", 3007 << 20), 1),
         ];
+        let disks = [PlanDisk {
+            path: PathBuf::from(&src),
+            model: Some("Disco de pruebas".into()),
+            serial: Some("SERIE1234".into()),
+            size: 3 << 30,
+            whole: true,
+        }];
         let dest = Destination {
             device: PathBuf::from(&dst),
             disk: "loop".into(),
@@ -964,50 +1228,410 @@ mod tests {
             mountpoint: None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        run_plan(&items, &[PathBuf::from(&src)], &dest, tx);
-        let mut done = Vec::new();
-        let mut table = None;
-        let mut commands = 0;
+        run_plan(&items, &disks, &dest, tx);
+        let mut valid = 0;
+        let mut set_path = None;
         for ev in rx.try_iter() {
             match ev {
-                PlanEvent::Done(i, r) => done.push((i, *r)),
-                PlanEvent::Table(t) => table = Some(t),
-                PlanEvent::Command(_) => commands += 1,
-                PlanEvent::Part(_) => {}
+                PlanEvent::Done(_, r) => {
+                    if r.as_ref().as_ref().is_ok_and(|(rep, _)| {
+                        rep.error.is_none() && rep.verdict() == Verdict::Valid
+                    }) {
+                        valid += 1;
+                    }
+                }
+                PlanEvent::Set(r) => set_path = r.ok(),
+                _ => {}
             }
         }
         let dmnt = format!(
             "/run/partshield/destino/{}",
             Path::new(&dst).file_name().unwrap().to_string_lossy()
         );
-        let table_text = table
-            .as_ref()
-            .and_then(|t| t.as_ref().ok())
-            .map(|p| std::fs::read_to_string(p).unwrap_or_default());
-        let _ = std::process::Command::new("umount").arg(&dmnt).status();
-        let _ = sh(&format!("losetup -d {src} {dst}"));
-        for p in [&p1, &p2] {
-            if !p.starts_with(&src) {
-                let _ = sh(&format!("losetup -d {p}"));
+        let copies = PathBuf::from(&dmnt).join("partshield-copias");
+        // El original se desconecta: dos Btrfs con el mismo UUID no conviven.
+        // Y se borra la caché de blkid, que recordaría el loop ya suelto.
+        let forget = "rm -f /run/blkid/blkid.tab /run/blkid/blkid.tab.old";
+        let _ = sh_out(&format!(
+            "partx -d {src}; losetup -d {src} {p1} {p2}; {forget}"
+        ));
+
+        // Una restauración y sus comprobaciones; devuelve el error si falla.
+        let check =
+            |found: &crate::restore::FoundSet, img: &str, shrunk: bool| -> Result<(), String> {
+                let disk = sh(&format!("losetup -f --show {d}/{img}"));
+                let r = restore_to(found, &disk);
+                let _ = sh_out(&format!("losetup -d {disk}"));
+                r.map_err(|e| format!("{img}: restaurar falló: {e}"))?;
+                let t = table_of(&format!("{d}/{img}"));
+                if t.len() != 2 || t[0] != src_table[0] {
+                    return Err(format!("{img}: la primera partición no es igual"));
+                }
+                let same_last = t[1] == src_table[1];
+                let ids_kept = (t[1].0, &t[1].2, &t[1].3)
+                    == (src_table[1].0, &src_table[1].2, &src_table[1].3);
+                if shrunk && !(ids_kept && t[1].1 < src_table[1].1) {
+                    return Err(format!(
+                        "{img}: la última partición no se encogió bien: {t:?}"
+                    ));
+                }
+                if !shrunk && !same_last {
+                    return Err(format!("{img}: la tabla no es igual: {t:?}"));
+                }
+                let (n1, n2) = (
+                    part_loop(&format!("{d}/{img}"), 0),
+                    part_loop(&format!("{d}/{img}"), 1),
+                );
+                let out = (|| {
+                    if sh(&format!("sha256sum < {n1}")) != p1_hash {
+                        return Err(format!("{img}: la ext4 no es idéntica"));
+                    }
+                    if sh(&format!("blkid -s UUID -o value {n2}")) != uuid {
+                        return Err(format!("{img}: el Btrfs no tiene el UUID original"));
+                    }
+                    let o = sh_out(&format!(
+                    "m=$(mktemp -d) && mount -o ro {n2} $m && \
+                     cmp $m/@/datos.bin {d}/datos.bin && cat $m/@home/ana/nota.txt && \
+                     btrfs subvolume list $m | awk '{{print $NF}}' | sort | tr '\\n' ' '; umount $m"
+                ));
+                    let text = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    if text != "hola\n@ @home" {
+                        return Err(format!("{img}: contenido del Btrfs: {text:?}"));
+                    }
+                    Ok(())
+                })();
+                // Suelta los loops y borra la caché de blkid: la siguiente
+                // restauración pondrá el mismo UUID en otro disco.
+                let _ = sh_out(&format!("losetup -d {n1} {n2}; {forget}"));
+                out
+            };
+
+        let result = (|| -> Result<(), String> {
+            if valid != 2 {
+                return Err(format!("la copia no salió válida: {valid} de 2 partes"));
+            }
+            let set_path = set_path.clone().ok_or("no se escribió el conjunto")?;
+            let found = sets_in(&copies, Path::new(&dst));
+            if found.len() != 1 || found[0].source != Source::SetFile {
+                return Err(format!("conjuntos encontrados: {}", found.len()));
+            }
+            let f = &found[0];
+            if f.not_restorable().is_some() || f.set.verdict() != SetVerdict::Valid {
+                return Err("el conjunto no sale restaurable y válido".into());
+            }
+            if f.set.disk.serial.as_deref() != Some("SERIE1234") {
+                return Err("el conjunto no guarda el número de serie".into());
+            }
+            if f.min_size >= 2 << 30 {
+                return Err(format!("tamaño mínimo mal calculado: {}", f.min_size));
+            }
+
+            // Un archivo de la copia dañado: no se escribe nada en el disco.
+            let stream = sh(&format!("ls {}/*.raw.zst", copies.display()));
+            sh(&format!(
+                "cp {stream} {d}/bueno.zst && \
+                 printf 'X' | dd of={stream} bs=1 seek=100 conv=notrunc status=none"
+            ));
+            let disk = sh(&format!("losetup -f --show {d}/igual.img"));
+            let bad = restore_to(f, &disk);
+            let untouched = sh_out(&format!("sfdisk -J {disk}"));
+            let _ = sh_out(&format!("losetup -d {disk}"));
+            sh(&format!("cp {d}/bueno.zst {stream}"));
+            let e = bad.err().ok_or("la copia dañada se restauró")?;
+            if !e.contains("no se ha escrito nada") || untouched.status.success() {
+                return Err(format!("copia dañada: {e}"));
+            }
+
+            // Demasiado pequeño incluso encogiendo el Btrfs: se rechaza antes.
+            let disk = sh(&format!("losetup -f --show {d}/pequeno.img"));
+            let small = restore_to(f, &disk);
+            let untouched = sh_out(&format!("sfdisk -J {disk}"));
+            let _ = sh_out(&format!("losetup -d {disk}"));
+            let e = small.err().ok_or("se restauró en un disco donde no cabe")?;
+            if !e.contains("demasiado pequeño") || untouched.status.success() {
+                return Err(format!("disco pequeño: {e}"));
+            }
+
+            check(f, "igual.img", false)?;
+            check(f, "mayor.img", false)?;
+            check(f, "menor.img", true)?;
+
+            // Sin conjunto (copias de la ISO anterior): se adopta la tabla
+            // con los informes de sus particiones.
+            if !real_nodes {
+                eprintln!("sin nodos de partición: no se prueba la copia sin conjunto");
+                return Ok(());
+            }
+            sh(&format!("mv {} {d}/", set_path.display()));
+            let found = sets_in(&copies, Path::new(&dst));
+            if found.len() != 1 || found[0].source != Source::Adopted {
+                return Err(format!("copias adoptadas: {}", found.len()));
+            }
+            let f = &found[0];
+            if f.set.parts.len() != 2 || f.not_restorable().is_some() {
+                return Err(format!("copia adoptada incompleta: {:?}", f.set.parts));
+            }
+            sh(&format!(
+                "truncate -s 0 {d}/igual.img && truncate -s 3G {d}/igual.img"
+            ));
+            check(f, "igual.img", false)
+        })();
+        let _ = sh_out(&format!("umount {dmnt}; losetup -d {dst}"));
+        result.unwrap();
+    }
+
+    /// Disco entero en un solo archivo: se reconoce por su tabla GPT (una
+    /// imagen de partición suelta no se ofrece) y se restaura en un disco
+    /// igual o mayor; en uno menor se rechaza sin escribir.
+    #[test]
+    fn whole_disk_image_restore_on_loops() {
+        use crate::restore::{sets_in, Source};
+        if !nix_root() || std::env::var_os("PARTSHIELD_GUI_E2E").is_none() {
+            eprintln!("omitida: PARTSHIELD_GUI_E2E=1 y root");
+            return;
+        }
+        let _one = LOOPS.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("PARTSHIELD_SANDBOX", "1");
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().display().to_string();
+        sh(&format!(
+            "truncate -s 400M {d}/src.img {d}/igual.img && truncate -s 600M {d}/mayor.img && \
+             truncate -s 300M {d}/menor.img && mkdir {d}/copias && \
+             printf 'label: gpt\\n,64M\\n,\\n' | sfdisk -q {d}/src.img"
+        ));
+        let src_img = format!("{d}/src.img");
+        let (p1, p2) = (part_loop(&src_img, 0), part_loop(&src_img, 1));
+        sh(&format!(
+            "mkfs.ext4 -q {p1} && mkfs.ext4 -q {p2} && m=$(mktemp -d) && mount {p2} $m && \
+             head -c 3M /dev/urandom > $m/datos.bin && umount $m"
+        ));
+        let hashes = (
+            sh(&format!("sha256sum < {p1}")),
+            sh(&format!("sha256sum < {p2}")),
+        );
+        let src = sh(&format!("losetup -f --show {src_img}"));
+        let copies = PathBuf::from(format!("{d}/copias"));
+        let backup = |device: &str| {
+            backup_raw(
+                &mut Session::new(false),
+                &RawOptions {
+                    device: Path::new(device),
+                    dest_dir: &copies,
+                    scratch_dir: None,
+                    zstd_level: 3,
+                    hash: HashAlgo::Blake3,
+                    sign_key: None,
+                },
+            )
+        };
+        // El disco entero y, aparte, una partición suelta.
+        let whole = backup(&src);
+        let single = backup(&p1);
+        let _ = sh_out(&format!("losetup -d {src} {p1} {p2}"));
+        let src_table = table_of(&src_img);
+
+        let result = (|| -> Result<(), String> {
+            let (report, _) = whole.map_err(|e| format!("copia del disco: {e:#}"))?;
+            single.map_err(|e| format!("copia de la partición: {e:#}"))?;
+            if report.verdict() != Verdict::Valid {
+                return Err(format!(
+                    "la imagen del disco no es válida: {:?}",
+                    report.verification
+                ));
+            }
+            let found = sets_in(&copies, Path::new("/dev/null"));
+            if found.len() != 1 || found[0].source != Source::Image {
+                return Err(format!(
+                    "se esperaba solo la imagen del disco: {:?}",
+                    found.iter().map(|f| &f.source).collect::<Vec<_>>()
+                ));
+            }
+            let f = &found[0];
+            if f.set.verdict() != SetVerdict::Valid || f.min_size != 400 << 20 {
+                return Err(format!("imagen mal descrita: {} bytes", f.min_size));
+            }
+
+            let disk = sh(&format!("losetup -f --show {d}/menor.img"));
+            let small = restore_to(f, &disk);
+            let untouched = sh_out(&format!("sfdisk -J {disk}"));
+            let _ = sh_out(&format!("losetup -d {disk}"));
+            let e = small.err().ok_or("se restauró en un disco menor")?;
+            if !e.contains("No se ha escrito nada") || untouched.status.success() {
+                return Err(format!("disco menor: {e}"));
+            }
+
+            for img in ["igual.img", "mayor.img"] {
+                let disk = sh(&format!("losetup -f --show {d}/{img}"));
+                let r = restore_to(f, &disk);
+                let gpt = sh_out(&format!("sgdisk -v {disk}"));
+                let _ = sh_out(&format!("losetup -d {disk}"));
+                r.map_err(|e| format!("{img}: {e}"))?;
+                let gpt = String::from_utf8_lossy(&gpt.stdout).to_string();
+                if !gpt.contains("No problems found") {
+                    return Err(format!("{img}: la tabla GPT tiene problemas: {gpt}"));
+                }
+                let path = format!("{d}/{img}");
+                if table_of(&path) != src_table {
+                    return Err(format!("{img}: la tabla no es igual"));
+                }
+                let (n1, n2) = (part_loop(&path, 0), part_loop(&path, 1));
+                let got = (
+                    sh(&format!("sha256sum < {n1}")),
+                    sh(&format!("sha256sum < {n2}")),
+                );
+                let _ = sh_out(&format!("losetup -d {n1} {n2}"));
+                if got != hashes {
+                    return Err(format!("{img}: las particiones no son idénticas"));
+                }
+            }
+            Ok(())
+        })();
+        result.unwrap();
+    }
+
+    /// Paso 2 de `iso/test/restore-boot-test.sh`: copia el disco arrancable
+    /// `src.img` del directorio PARTSHIELD_BOOT_E2E_DIR y lo restaura en
+    /// cuatro imágenes (por particiones y en un solo archivo, del mismo
+    /// tamaño y mayor) que el paso 3 arranca en QEMU. Sin esa variable no
+    /// hace nada.
+    #[test]
+    fn restore_images_for_boot_test() {
+        use crate::restore::{sets_in, Source};
+        let Some(work) = std::env::var_os("PARTSHIELD_BOOT_E2E_DIR") else {
+            return;
+        };
+        let _one = LOOPS.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("PARTSHIELD_SANDBOX", "1");
+        let d = PathBuf::from(work).display().to_string();
+        let src_img = format!("{d}/src.img");
+        let size: u64 = sh(&format!("stat -c %s {src_img}")).parse().unwrap();
+        sh(&format!(
+            "rm -f {d}/dst.img {d}/por-particiones-*.img {d}/un-archivo-*.img && \
+             truncate -s 16G {d}/dst.img && \
+             truncate -s {size} {d}/por-particiones-igual.img {d}/un-archivo-igual.img && \
+             truncate -s {} {d}/por-particiones-mayor.img {d}/un-archivo-mayor.img",
+            size + (1 << 30)
+        ));
+        let src = sh(&format!("losetup -f --show {src_img}"));
+        let dst = sh(&format!("losetup -f --show {d}/dst.img"));
+        sh(&format!("mkfs.ext4 -q -L copias {dst}"));
+        let _ = sh_out(&format!("partx -u {src}"));
+        let real_nodes = Path::new(&format!("{src}p2")).exists();
+        let (p1, p2) = if real_nodes {
+            (format!("{src}p1"), format!("{src}p2"))
+        } else {
+            (part_loop(&src_img, 0), part_loop(&src_img, 1))
+        };
+        let t = table_of(&src_img);
+        let vol = |path: &str, fstype: &str, sectors: u64| Volume {
+            path: PathBuf::from(path),
+            kind: "part".into(),
+            depth: 0,
+            size: sectors * 512,
+            fstype: Some(fstype.into()),
+            label: None,
+            uuid: None,
+            parttype: None,
+            mountpoints: vec![],
+        };
+        let located = |v: Volume, index: usize| {
+            let mut it = PlanItem::new(&v);
+            it.disk = Some(PathBuf::from(&src));
+            it.index = Some(index);
+            it
+        };
+        let items = [
+            located(vol(&p1, "vfat", t[0].1), 0),
+            located(vol(&p2, "btrfs", t[1].1), 1),
+        ];
+        let disks = [PlanDisk {
+            path: PathBuf::from(&src),
+            model: Some("Disco arrancable de pruebas".into()),
+            serial: None,
+            size,
+            whole: true,
+        }];
+        let dest = Destination {
+            device: PathBuf::from(&dst),
+            disk: "loop".into(),
+            fstype: "ext4".into(),
+            label: None,
+            size: 16 << 30,
+            mountpoint: None,
+        };
+
+        // Por particiones (la interfaz) y, aparte, el disco en un archivo.
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_plan(&items, &disks, &dest, tx);
+        for ev in rx.try_iter() {
+            if let PlanEvent::Done(i, r) = ev {
+                let verdict = match r.as_ref() {
+                    Ok((rep, _)) => format!("{:?}", rep.verdict()),
+                    Err(e) => format!("error: {e}"),
+                };
+                println!("copia por particiones, parte {}: {verdict}", i + 1);
             }
         }
-        assert!(table_text.unwrap().contains("label: gpt"));
-        assert!(commands > 0);
-        assert_eq!(done.len(), 2);
-        for (i, r) in &done {
-            let (report, _) = r.as_ref().unwrap_or_else(|e| panic!("parte {i}: {e}"));
-            assert_eq!(report.error, None, "parte {i}");
-            // ext4 pasa por e2fsck y Btrfs por btrfs check: las dos válidas.
-            assert_eq!(
-                report.verdict(),
-                partshield_core::types::Verdict::Valid,
-                "parte {i}: {:#?}",
-                report.verification
-            );
+        let dmnt = format!(
+            "/run/partshield/destino/{}",
+            Path::new(&dst).file_name().unwrap().to_string_lossy()
+        );
+        let copies = PathBuf::from(&dmnt).join("partshield-copias");
+        let image = backup_raw(
+            &mut Session::new(false),
+            &RawOptions {
+                device: Path::new(&src),
+                dest_dir: &copies,
+                scratch_dir: None,
+                zstd_level: 3,
+                hash: HashAlgo::Blake3,
+                sign_key: None,
+            },
+        );
+        match &image {
+            Ok((rep, _)) => println!("copia en un archivo: {:?}", rep.verdict()),
+            Err(e) => println!("copia en un archivo: error: {e:#}"),
         }
+        let forget = "rm -f /run/blkid/blkid.tab /run/blkid/blkid.tab.old";
+        let _ = sh_out(&format!(
+            "partx -d {src}; losetup -d {src} {p1} {p2}; {forget}"
+        ));
+
+        let result = (|| -> Result<(), String> {
+            image.as_ref().map_err(|e| format!("{e:#}"))?;
+            let found = sets_in(&copies, Path::new(&dst));
+            for (source, name) in [
+                (Source::SetFile, "por-particiones"),
+                (Source::Image, "un-archivo"),
+            ] {
+                let f = found
+                    .iter()
+                    .find(|f| f.source == source)
+                    .ok_or(format!("no se encontró la copia {name}"))?;
+                for suffix in ["igual", "mayor"] {
+                    let img = format!("{d}/{name}-{suffix}.img");
+                    let disk = sh(&format!("losetup -f --show {img}"));
+                    let r = restore_to(f, &disk);
+                    let _ = sh_out(&format!("partx -d {disk}; losetup -d {disk}; {forget}"));
+                    let _ = sh_out("btrfs device scan --forget");
+                    r.map_err(|e| format!("{name}-{suffix}: {e}"))?;
+                    println!("restaurado {name}-{suffix}");
+                }
+            }
+            Ok(())
+        })();
+        let _ = sh_out(&format!(
+            "umount {dmnt}; losetup -d {dst}; rm -f {d}/dst.img"
+        ));
+        result.unwrap();
+    }
+
+    #[test]
+    fn default_subvolume_is_none_for_the_top_level() {
+        assert_eq!(parse_default_subvolume("ID 5 (FS_TREE)\n"), None);
         assert_eq!(
-            done[1].1.as_ref().unwrap().0.mode,
-            partshield_core::types::Mode::Send
+            parse_default_subvolume("ID 256 gen 7 top level 5 path @\n").as_deref(),
+            Some("@")
         );
     }
 

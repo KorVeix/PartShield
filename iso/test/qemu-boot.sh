@@ -59,6 +59,9 @@ boot() { # boot MODO
     if [[ $want == PARTSHIELD_READY && $line != *user=ok* ]]; then
         echo "FALLO  $mode: falta el usuario partshield: $line"; return 1
     fi
+    if [[ $want == PARTSHIELD_READY && $line != *toram=1* ]]; then
+        echo "FALLO  $mode: el sistema no se cargó en memoria: $line"; return 1
+    fi
     case $mode in
         secureboot) [[ $line == *secureboot=1* ]] || { echo "FALLO  $mode: arrancó sin Secure Boot: $line"; return 1; } ;;
         uefi) [[ $line == *secureboot=0* ]] || { echo "FALLO  $mode: $line"; return 1; } ;;

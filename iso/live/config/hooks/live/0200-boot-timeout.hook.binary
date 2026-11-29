@@ -8,3 +8,10 @@ sed -i 's/^timeout 0$/timeout 50/' isolinux/isolinux.cfg
 grep -q '^timeout 50$' isolinux/isolinux.cfg
 sed -i '1i set timeout=5' boot/grub/config.cfg
 grep -q '^set timeout=5$' boot/grub/config.cfg
+
+# La segunda entrada del menú (la «fail-safe» de live-build) es aquí la que
+# arranca sin cargar el sistema en memoria: que el menú lo diga.
+for f in boot/grub/grub.cfg isolinux/live.cfg isolinux/menu.cfg; do
+    [ -f "$f" ] && sed -i -E 's/\(fail-?safe mode\)/(poca memoria: sin cargar en RAM)/I' "$f"
+done
+true
