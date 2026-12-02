@@ -45,7 +45,8 @@
   montaje en solo lectura y comparación con el original. Una imagen de disco
   entero se comprueba partición a partición.
 - Avisa de un NTFS sin cerrar y de BitLocker antes de copiar, y nunca da esas
-  copias por comprobadas.
+  copias por comprobadas. Lo mismo con un ext3 o ext4 que no se cerró (Linux
+  hibernado o apagado a la fuerza): avisa, copia y lo deja en ámbar, no en rojo.
 - Restaura un disco entero desde la interfaz: eliges la copia, eliges el
   disco y confirmas con su modelo y número de serie. Vale para una copia
   hecha por particiones y para un disco entero en un solo archivo, también

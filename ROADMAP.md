@@ -23,6 +23,11 @@ everything else in an advanced mode.
 - Unclean NTFS (Windows hibernated or shut down with Fast Startup) and
   BitLocker are detected: a warning before copying, and the backup is never
   green.
+- ext3 and ext4 are covered end to end like NTFS and FAT: backed up sector by
+  sector, verified with `e2fsck` and a read-only mount, restored bit for bit.
+  A filesystem with a pending journal (Linux hibernated or not shut down) is
+  detected: a warning before copying, and the backup is amber, never green and
+  no longer red.
 - A whole-disk raw image is verified partition by partition (fsck and mount).
 - The space estimate counts the scratch space verification needs, and
   measures the destination even when it isn't mounted.

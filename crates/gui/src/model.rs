@@ -608,8 +608,8 @@ pub fn measure_free(dest: &Destination) -> Option<u64> {
     free
 }
 
-/// Aviso de una partición antes de copiarla: BitLocker, NTFS sin cerrar o
-/// NTFS que no se pudo comprobar. El origen solo se lee.
+/// Aviso de una partición antes de copiarla: BitLocker, o un NTFS o un
+/// ext2/3/4 sin cerrar o que no se pudo comprobar. El origen solo se lee.
 pub fn volume_warning(v: &Volume) -> Option<String> {
     if v.is_bitlocker() {
         return Some(
@@ -623,6 +623,16 @@ pub fn volume_warning(v: &Volume) -> Option<String> {
         return match ntfs_state(&mut Session::new(false), &v.path) {
             NtfsState::Clean => None,
             NtfsState::NotClean(why) | NtfsState::Unknown(why) => Some(why),
+        };
+    }
+    // Montado, el diario está pendiente por definición: no es un aviso (y
+    // montado en escritura la copia sector a sector ya se niega).
+    let mounted = v.mountpoints.iter().any(|m| m.starts_with('/'));
+    if matches!(v.fstype.as_deref(), Some("ext2" | "ext3" | "ext4")) && !mounted {
+        use partshield_core::raw::{ext_state, ExtState};
+        return match ext_state(&v.path) {
+            ExtState::Clean => None,
+            ExtState::NotClean(why) | ExtState::Unknown(why) => Some(why),
         };
     }
     None

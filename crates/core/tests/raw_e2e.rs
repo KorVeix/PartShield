@@ -243,7 +243,8 @@ fn raw_image_checks_structure_of_other_filesystems() {
             .output()
             .is_ok_and(|o| o.status.success())
     };
-    let cases: [(&str, &[&str], &str); 5] = [
+    let cases: [(&str, &[&str], &str); 6] = [
+        ("mkfs.ext3", &["-q"], "e2fsck"),
         ("mkfs.ext4", &["-q"], "e2fsck"),
         ("mkfs.vfat", &[], "fsck.vfat"),
         ("mkfs.exfat", &[], "fsck.exfat"),
@@ -294,6 +295,175 @@ fn raw_image_checks_structure_of_other_filesystems() {
             v.steps
         );
         assert_eq!(report.verdict(), Verdict::Valid, "{mkfs}: {:#?}", v.steps);
+    }
+}
+
+/// ext3 y ext4, de punta a punta: copia válida con los cinco pasos, y
+/// restaurada en otro dispositivo queda idéntica bit a bit, pasa `e2fsck` y
+/// se monta con los mismos archivos.
+#[test]
+fn ext3_and_ext4_backup_verify_and_restore() {
+    if std::env::var_os("PARTSHIELD_E2E").is_none() {
+        eprintln!("omitido: define PARTSHIELD_E2E=1 (necesita root y loop devices)");
+        return;
+    }
+    for fs_name in ["ext3", "ext4"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = Loop::new(tmp.path(), "origen", 256 << 20);
+        sh(
+            &format!("mkfs.{fs_name}"),
+            &["-q", "-L", "datos", &origin.dev],
+        );
+        origin.mount("rw");
+        fs::create_dir(origin.mnt.join("docs")).unwrap();
+        let noise: Vec<u8> = (0..2_000_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        fs::write(origin.mnt.join("docs/grande.bin"), &noise).unwrap();
+        fs::write(origin.mnt.join("nota.txt"), "hola\n").unwrap();
+        origin.umount();
+        assert_eq!(
+            raw::ext_state(Path::new(&origin.dev)),
+            raw::ExtState::Clean,
+            "{fs_name}"
+        );
+
+        let dest = tmp.path().join("copias");
+        let (report, report_path) = backup_raw(
+            &mut Session::new(false),
+            &RawOptions {
+                device: Path::new(&origin.dev),
+                dest_dir: &dest,
+                scratch_dir: Some(tmp.path()),
+                zstd_level: 3,
+                hash: HashAlgo::Blake3,
+                sign_key: None,
+            },
+        )
+        .unwrap();
+        let v = report.verification.as_ref().unwrap();
+        assert_eq!(
+            report.verdict(),
+            Verdict::Valid,
+            "{fs_name}: {:?} {:#?}",
+            report.error,
+            v.steps
+        );
+        for name in [
+            "restaurar",
+            "estructura",
+            "montaje",
+            "comparacion",
+            "muestra",
+        ] {
+            assert_eq!(step(v, name), StepStatus::Passed, "{fs_name} {name}");
+        }
+
+        let (stream, image) = load_from_report(&report_path).unwrap().unwrap();
+        let copy = Loop::new(tmp.path(), "copia", 256 << 20);
+        let digest = raw::restore_to(
+            &mut Session::new(false),
+            &stream,
+            &image,
+            Path::new(&copy.dev),
+        )
+        .unwrap();
+        assert_eq!(digest, image.content_digest, "{fs_name}");
+        sh("e2fsck", &["-f", "-n", &copy.dev]);
+        origin.mount("ro");
+        copy.mount("ro");
+        let c = compare_trees(&origin.mnt, &copy.mnt).unwrap();
+        assert!(c.identical(), "{fs_name}: {:?}", c.differences);
+        assert_eq!(
+            fs::read(copy.mnt.join("docs/grande.bin")).unwrap(),
+            noise,
+            "{fs_name}"
+        );
+        copy.umount();
+        origin.umount();
+    }
+}
+
+/// Un ext3 o ext4 que no se cerró (Linux hibernado, colgado o apagado a la
+/// fuerza) tiene el diario pendiente. La copia es fiel, pero nunca sale
+/// válida ni se da por rota: «estructura» se omite y explica cómo cerrarlo,
+/// y el montaje se hace sin repetir el diario.
+#[test]
+fn raw_image_of_unclean_ext_is_never_valid_nor_invalid() {
+    if std::env::var_os("PARTSHIELD_E2E").is_none() {
+        eprintln!("omitido: define PARTSHIELD_E2E=1 (necesita root y loop devices)");
+        return;
+    }
+    for fs_name in ["ext3", "ext4"] {
+        let tmp = tempfile::tempdir().unwrap();
+        // Se copia el archivo de imagen con el sistema montado: es lo que
+        // queda en el disco cuando el equipo se apaga sin desmontar.
+        let live = Loop::new(tmp.path(), "vivo", 128 << 20);
+        sh(&format!("mkfs.{fs_name}"), &["-q", &live.dev]);
+        live.mount("rw");
+        fs::write(live.mnt.join("nota.txt"), "hola\n").unwrap();
+        sh("sync", &[]);
+        let unclean = tmp.path().join("origen.img");
+        sh(
+            "cp",
+            &[
+                "--sparse=always",
+                tmp.path().join("vivo.img").to_str().unwrap(),
+                unclean.to_str().unwrap(),
+            ],
+        );
+        live.umount();
+        let dev = sh("losetup", &["--find", "--show", unclean.to_str().unwrap()]);
+        let origin = Loop {
+            dev,
+            mnt: tmp.path().join("origen-mnt"),
+        };
+        fs::create_dir(&origin.mnt).unwrap();
+        assert!(
+            matches!(
+                raw::ext_state(Path::new(&origin.dev)),
+                raw::ExtState::NotClean(_)
+            ),
+            "{fs_name}"
+        );
+        let before = fs::read(&unclean).unwrap();
+
+        let dest = tmp.path().join("copias");
+        let (report, _) = backup_raw(
+            &mut Session::new(false),
+            &RawOptions {
+                device: Path::new(&origin.dev),
+                dest_dir: &dest,
+                scratch_dir: Some(tmp.path()),
+                zstd_level: 3,
+                hash: HashAlgo::Blake3,
+                sign_key: None,
+            },
+        )
+        .unwrap();
+        let v = report.verification.as_ref().unwrap();
+        assert_eq!(
+            report.verdict(),
+            Verdict::Reduced,
+            "{fs_name}: {:?} {:#?}",
+            report.error,
+            v.steps
+        );
+        assert_eq!(step(v, "estructura"), StepStatus::Skipped, "{fs_name}");
+        let why = &v
+            .steps
+            .iter()
+            .find(|s| s.name == "estructura")
+            .unwrap()
+            .detail;
+        assert!(why.contains("diario"), "{fs_name}: {why}");
+        assert_eq!(step(v, "montaje"), StepStatus::Passed, "{fs_name}");
+        let how = &v.steps.iter().find(|s| s.name == "montaje").unwrap().detail;
+        assert!(how.contains("noload"), "{fs_name}: {how}");
+        assert_eq!(step(v, "comparacion"), StepStatus::Passed, "{fs_name}");
+        // El origen no se ha tocado: ni la copia ni las comprobaciones
+        // repiten su diario.
+        assert_eq!(fs::read(&unclean).unwrap(), before, "{fs_name}");
     }
 }
 

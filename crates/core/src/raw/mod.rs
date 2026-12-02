@@ -512,6 +512,11 @@ fn structure_check(s: &mut Session, dev: &str) -> (StepStatus, String) {
             }
         }
     }
+    if is_ext(&fstype) {
+        if let ExtState::NotClean(why) = ext_state(Path::new(dev)) {
+            return (StepStatus::Skipped, why);
+        }
+    }
     let Some((prog, args)) = fs_checker(&fstype) else {
         return (
             StepStatus::Skipped,
@@ -599,6 +604,70 @@ pub fn ntfs_state(s: &mut Session, dev: &Path) -> NtfsState {
     }
 }
 
+fn is_ext(fstype: &str) -> bool {
+    matches!(fstype, "ext2" | "ext3" | "ext4")
+}
+
+/// Si un ext2, ext3 o ext4 está cerrado limpiamente. Un Linux hibernado,
+/// colgado o apagado a la fuerza deja el diario con cambios sin aplicar:
+/// la copia sería fiel, pero de un sistema sin cerrar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtState {
+    Clean,
+    /// No está cerrado: por qué y cómo arreglarlo.
+    NotClean(String),
+    /// No se pudo comprobar: por qué. No es lo mismo que limpio.
+    Unknown(String),
+}
+
+/// Lee el superbloque de `dev` (solo lectura, sin lanzar ningún programa)
+/// y mira si el diario está pendiente de repetir (`needs_recovery`).
+pub fn ext_state(dev: &Path) -> ExtState {
+    let read = || -> Result<[u8; EXT_SB_LEN]> {
+        guard_path(dev)?;
+        let mut f = File::open(dev)?;
+        f.seek(SeekFrom::Start(EXT_SB_OFFSET))?;
+        let mut sb = [0u8; EXT_SB_LEN];
+        f.read_exact(&mut sb)?;
+        Ok(sb)
+    };
+    match read() {
+        Ok(sb) => ext_state_of(&sb),
+        Err(e) => ExtState::Unknown(format!(
+            "no se pudo comprobar si el sistema de archivos ext está cerrado ({e:#})"
+        )),
+    }
+}
+
+const EXT_SB_OFFSET: u64 = 1024;
+const EXT_SB_LEN: usize = 1024;
+const EXT_MAGIC: u16 = 0xEF53;
+/// `s_feature_incompat`: el diario tiene cambios sin aplicar.
+const EXT_INCOMPAT_RECOVER: u32 = 0x4;
+
+/// Estado según los 1024 bytes del superbloque ext (el que empieza en el
+/// byte 1024 del dispositivo).
+fn ext_state_of(sb: &[u8; EXT_SB_LEN]) -> ExtState {
+    let u16_at = |o: usize| u16::from_le_bytes([sb[o], sb[o + 1]]);
+    let u32_at = |o: usize| u32::from_le_bytes([sb[o], sb[o + 1], sb[o + 2], sb[o + 3]]);
+    if u16_at(0x38) != EXT_MAGIC {
+        return ExtState::Unknown(
+            "no se pudo comprobar si el sistema de archivos ext está cerrado: no tiene un \
+             superbloque ext"
+                .into(),
+        );
+    }
+    if u32_at(0x60) & EXT_INCOMPAT_RECOVER != 0 {
+        return ExtState::NotClean(
+            "este Linux no se cerró limpiamente (hibernado, colgado o apagado a la fuerza): \
+             el diario del sistema de archivos tiene cambios sin aplicar. Arráncalo, apágalo \
+             del todo y repite la copia"
+                .into(),
+        );
+    }
+    ExtState::Clean
+}
+
 /// `dev` tiene tabla de particiones y ningún sistema de archivos propio.
 fn is_partitioned(s: &mut Session, dev: &str) -> bool {
     let Ok(out) = s.run_unchecked(&Cmd::new("blkid").arg("-p").arg("-o").arg("export").arg(dev))
@@ -617,13 +686,27 @@ fn check_filesystem(s: &mut Session, dev: &str, mnt: &Path) -> (StepResult, Step
     let structure = structure_check(s, dev);
     let mount = match mountable(s, dev) {
         Some(why_not) => (StepStatus::Skipped, why_not),
-        None => match s.run(Cmd::new("mount").arg("-o").arg("ro").arg(dev).arg(mnt)) {
-            Ok(_) => match s.run(Cmd::new("umount").arg(mnt)) {
-                Ok(_) => (StepStatus::Passed, "montada en solo lectura".into()),
+        None => {
+            // Un ext con el diario pendiente no se monta en solo lectura
+            // sobre un dispositivo de solo lectura: el kernel querría
+            // repetir el diario. `noload` lo monta sin tocarlo.
+            let pending = matches!(ext_state(Path::new(dev)), ExtState::NotClean(_));
+            let (opts, how) = if pending {
+                (
+                    "ro,noload",
+                    "montada en solo lectura sin repetir el diario (noload)",
+                )
+            } else {
+                ("ro", "montada en solo lectura")
+            };
+            match s.run(Cmd::new("mount").arg("-o").arg(opts).arg(dev).arg(mnt)) {
+                Ok(_) => match s.run(Cmd::new("umount").arg(mnt)) {
+                    Ok(_) => (StepStatus::Passed, how.into()),
+                    Err(e) => (StepStatus::Failed, format!("{e:#}")),
+                },
                 Err(e) => (StepStatus::Failed, format!("{e:#}")),
-            },
-            Err(e) => (StepStatus::Failed, format!("{e:#}")),
-        },
+            }
+        }
     };
     (structure, mount)
 }
@@ -982,6 +1065,41 @@ mod tests {
         )
         .is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"m\xc3\xado");
+    }
+
+    /// Superbloque ext mínimo: magia y `s_feature_incompat`.
+    fn ext_sb(incompat: u32) -> [u8; EXT_SB_LEN] {
+        let mut sb = [0u8; EXT_SB_LEN];
+        sb[0x38..0x3A].copy_from_slice(&EXT_MAGIC.to_le_bytes());
+        sb[0x60..0x64].copy_from_slice(&incompat.to_le_bytes());
+        sb
+    }
+
+    #[test]
+    fn ext_with_pending_journal_is_not_clean() {
+        // 0x2 filetype, 0x40 extents: lo normal en un ext4 cerrado.
+        assert_eq!(ext_state_of(&ext_sb(0x2 | 0x40)), ExtState::Clean);
+        let pending = ext_state_of(&ext_sb(0x2 | 0x40 | EXT_INCOMPAT_RECOVER));
+        assert!(
+            matches!(&pending, ExtState::NotClean(why) if why.contains("diario")),
+            "{pending:?}"
+        );
+        assert!(matches!(
+            ext_state_of(&[0u8; EXT_SB_LEN]),
+            ExtState::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn ext_state_of_a_file_that_is_not_ext_is_unknown_not_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let short = dir.path().join("corto.img");
+        std::fs::write(&short, [0u8; 100]).unwrap();
+        assert!(matches!(ext_state(&short), ExtState::Unknown(_)));
+        assert!(matches!(
+            ext_state(&dir.path().join("no-existe")),
+            ExtState::Unknown(_)
+        ));
     }
 
     #[test]
