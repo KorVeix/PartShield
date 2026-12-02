@@ -24,9 +24,9 @@ RC=/run/partshield/gui.rc
 mkdir -p /run/partshield
 run() {
     if [ -w /dev/ttyS0 ]; then
-        { partshield-gui; echo $? > "$RC"; } | tee /dev/ttyS0
+        { /usr/bin/partshield-gui; echo $? > "$RC"; } | tee /dev/ttyS0
     else
-        partshield-gui
+        /usr/bin/partshield-gui
         echo $? > "$RC"
     fi
 }

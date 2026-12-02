@@ -1,0 +1,23 @@
+#!/bin/sh
+# `partshield-gui` escrito en la consola del live USB.
+#
+# La interfaz es una aplicación gráfica: necesita una pantalla, y en la ISO
+# se la da cage en la consola 7 (partshield-gui.service). Lanzado a pelo
+# desde una consola de texto no puede abrir ninguna ventana. Aquí, sin
+# pantalla gráfica, se arranca ese servicio y se pasa a su consola; con
+# ella (dentro de cage, o en un escritorio), se ejecuta el programa tal cual.
+REAL=/usr/bin/partshield-gui
+if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then
+    exec "$REAL" "$@"
+fi
+as_root() {
+    if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi
+}
+echo "Abriendo la interfaz de PartShield..."
+if ! as_root systemctl start partshield-gui.service; then
+    echo "No se pudo abrir la interfaz. Mira por qué con:" >&2
+    echo "  sudo systemctl status partshield-gui.service" >&2
+    exit 1
+fi
+# Si ya estaba abierta, el servicio no cambia de consola por sí solo.
+as_root chvt 7

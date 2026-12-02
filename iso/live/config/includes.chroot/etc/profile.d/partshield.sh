@@ -9,7 +9,7 @@ if [ -t 1 ] && [ -z "${PARTSHIELD_WELCOMED:-}" ]; then
     sudo partshield backup /ruta --dest /mnt/usb   copia + verificación
     sudo partshield --help                         todo lo demás
 
-  Interfaz gráfica: sudo systemctl start partshield-gui   (Alt+F7 / Alt+F1)
+  Interfaz gráfica: partshield-gui
 
   Herramientas: ddrescue, testdisk, photorec, smartctl, nvme, sgdisk, cryptsetup.
   GParted, TestDisk, PhotoRec y ddrescue están también en el menú

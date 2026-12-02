@@ -30,8 +30,9 @@ Environment=XKB_DEFAULT_LAYOUT=es
 ExecStartPre=-/usr/bin/chvt 7
 ExecStart=/usr/bin/cage -s -- /usr/lib/partshield/gui-session.sh
 # Al salir con «Salir a la consola» (código 0) se queda en la consola; si
-# la interfaz se cae, se reinicia. ExecStopPost vuelve a tty1 en ambos casos.
-ExecStopPost=-/usr/bin/chvt 1
+# la interfaz se cae, se reinicia. ExecStopPost vuelve a tty1 en ambos casos
+# y deja escrito cómo volver a abrirla (`partshield-gui`).
+ExecStopPost=-/usr/lib/partshield/to-console.sh
 Restart=on-failure
 RestartSec=2
 

@@ -88,7 +88,10 @@ fn build_window(app: &adw::Application) {
 fn header(app: &adw::Application) -> adw::HeaderBar {
     let header = adw::HeaderBar::new();
     let quit = gtk::Button::with_label("Salir a la consola");
-    quit.set_tooltip_text(Some("Cierra la interfaz y vuelve a la consola de texto"));
+    quit.set_tooltip_text(Some(
+        "Cierra la interfaz y vuelve a la consola de texto. Para volver a abrirla, \
+         escribe allí: partshield-gui",
+    ));
     let app = app.clone();
     quit.connect_clicked(move |_| app.quit());
     header.pack_end(&quit);
