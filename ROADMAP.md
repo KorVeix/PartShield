@@ -52,7 +52,9 @@ Scope of 0.1 is frozen. Everything below is planned and not started in
    space.
 3. **LUKS unlocking** from the GUI, so the filesystem inside is backed up and
    verified.
-4. **GParted and Xwayland on the ISO**, with root permissions inside cage.
+4. **GParted on the ISO**: done, together with TestDisk, PhotoRec and
+   ddrescue in the "Tools" menu. GParted runs on Wayland inside cage, so
+   Xwayland wasn't needed, and as root because the interface already is.
 5. **English interface** (gettext), Spanish kept as a translation.
 6. **External drives mounted read-only at boot**, with existing backups
    detected.
@@ -130,9 +132,12 @@ Turned on with a switch at the top. It includes:
 
 A separate button for utilities:
 
-- **GParted**, with Xwayland on the ISO. Root permissions inside cage still
-  need solving: launch it as root, or add a polkit agent.
-- Later: a terminal and disk SMART status.
+- **Partitions:** GParted.
+- **Data recovery:** TestDisk (lost partitions), PhotoRec (deleted files)
+  and ddrescue (a failing disk), each in a terminal inside the interface.
+  ddrescue has no menus, so its entry opens a root shell with a short guide.
+- Whatever isn't installed shows greyed out.
+- Later: disk SMART status.
 
 PartShield doesn't format disks. If the destination isn't usable, prepare
 it first with GParted.

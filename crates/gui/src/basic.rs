@@ -2,7 +2,7 @@
 //! empezar) y una barra de progreso. Lo técnico queda en el modo avanzado.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -160,38 +160,179 @@ fn action_card(icon: &str, title: &str, text: &str) -> gtk::Button {
     button
 }
 
-/// Menú «Herramientas». GParted solo si está instalado.
+/// Una herramienta del menú «Herramientas».
+struct Tool {
+    icon: &'static str,
+    label: &'static str,
+    tip: &'static str,
+    /// Programa que tiene que estar instalado.
+    program: &'static str,
+    /// Argumentos del programa.
+    args: &'static [&'static str],
+    /// Es de terminal: se abre dentro de un emulador de terminal.
+    terminal: bool,
+}
+
+/// Apartados del menú, con sus herramientas.
+const TOOLS: &[(&str, &[Tool])] = &[
+    (
+        "Particiones",
+        &[Tool {
+            icon: "drive-multidisk-symbolic",
+            label: "GParted",
+            tip: "Crear, borrar, mover o formatear particiones",
+            program: "gparted",
+            args: &[],
+            terminal: false,
+        }],
+    ),
+    (
+        "Recuperar datos",
+        &[
+            Tool {
+                icon: "edit-find-symbolic",
+                label: "TestDisk: particiones perdidas",
+                tip: "Busca particiones borradas y repara la tabla de particiones",
+                program: "testdisk",
+                args: &[],
+                terminal: true,
+            },
+            Tool {
+                icon: "folder-pictures-symbolic",
+                label: "PhotoRec: archivos borrados",
+                tip: "Recupera fotos, documentos y otros archivos borrados",
+                program: "photorec",
+                args: &[],
+                terminal: true,
+            },
+            Tool {
+                icon: "drive-harddisk-symbolic",
+                label: "ddrescue: disco que falla",
+                tip: "Saca una imagen de un disco con errores de lectura, insistiendo \
+                      solo donde falla",
+                program: "ddrescue",
+                args: &[],
+                terminal: true,
+            },
+        ],
+    ),
+];
+
+/// Emuladores de terminal que valen dentro de la sesión, por orden.
+const TERMINALS: &[&str] = &["foot", "xterm"];
+
+/// Letra de la terminal de la ISO.
+const FOOT_FONT: &str = "--font=monospace:size=13";
+
+/// Guion de la ISO que explica ddrescue y deja una consola abierta.
+const DDRESCUE_GUIDE: &str = "/usr/lib/partshield/ddrescue-guide.sh";
+
+/// Ruta de `program` si está instalado (también en sbin, que no siempre
+/// está en el PATH).
+pub(crate) fn find_program(program: &str) -> Option<PathBuf> {
+    find_program_in(program, std::env::var_os("PATH").as_deref())
+}
+
+fn find_program_in(program: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let extra = ["/usr/local/sbin", "/usr/sbin", "/sbin"].map(PathBuf::from);
+    path.map(|p| std::env::split_paths(p).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .chain(extra)
+        .map(|dir| dir.join(program))
+        .find(|p| p.is_file())
+}
+
+/// El comando que lanza `tool`: el programa tal cual, o dentro de la
+/// terminal si es de consola. `None` si falta el programa o la terminal.
+fn tool_command(
+    tool: &Tool,
+    find: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+    let program = find(tool.program)?;
+    if !tool.terminal {
+        return Some((program, tool.args.iter().map(Into::into).collect()));
+    }
+    let terminal = TERMINALS.iter().find_map(|t| find(t))?;
+    // ddrescue no tiene menús: se abre una consola con las instrucciones.
+    let guide = Path::new(DDRESCUE_GUIDE);
+    let inner: Vec<std::ffi::OsString> = if tool.program == "ddrescue" && guide.is_file() {
+        vec![guide.into()]
+    } else if tool.program == "ddrescue" {
+        vec![
+            "sh".into(),
+            "-c".into(),
+            "ddrescue --help; exec bash".into(),
+        ]
+    } else {
+        std::iter::once(program.into_os_string())
+            .chain(tool.args.iter().map(Into::into))
+            .collect()
+    };
+    // La letra por defecto de foot (8 puntos) se queda pequeña a pantalla
+    // completa.
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    if terminal.file_name().is_some_and(|n| n == "foot") {
+        args.push(FOOT_FONT.into());
+    }
+    args.push("-e".into());
+    args.extend(inner);
+    Some((terminal, args))
+}
+
+/// Menú «Herramientas»: particiones y recuperación de datos. Lo que no
+/// esté instalado sale apagado.
 fn tools_button() -> gtk::MenuButton {
     let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
     list.set_margin_top(6);
     list.set_margin_bottom(6);
-    let gparted = ["/usr/sbin/gparted", "/usr/bin/gparted"]
-        .into_iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists());
-    let item = gtk::Button::builder()
-        .child(
-            &adw::ButtonContent::builder()
-                .icon_name("drive-multidisk-symbolic")
-                .label("GParted: particiones")
-                .build(),
-        )
-        .build();
-    item.add_css_class("flat");
-    match gparted {
-        Some(path) => {
-            item.set_tooltip_text(Some("Crear, borrar o formatear particiones"));
-            item.connect_clicked(move |_| {
-                let _ = std::process::Command::new(&path).spawn();
-            });
-        }
-        None => {
-            item.set_sensitive(false);
-            item.set_tooltip_text(Some("No está en esta versión de la ISO"));
+    list.set_margin_start(6);
+    list.set_margin_end(6);
+    let pop = gtk::Popover::builder().child(&list).build();
+    for (section, tools) in TOOLS {
+        let title = gtk::Label::new(Some(section));
+        title.set_halign(gtk::Align::Start);
+        title.add_css_class("heading");
+        title.add_css_class("dim-label");
+        title.set_margin_top(6);
+        title.set_margin_start(6);
+        list.append(&title);
+        for tool in *tools {
+            let item = gtk::Button::builder()
+                .child(
+                    &adw::ButtonContent::builder()
+                        .icon_name(tool.icon)
+                        .label(tool.label)
+                        .halign(gtk::Align::Start)
+                        .build(),
+                )
+                .build();
+            item.add_css_class("flat");
+            match tool_command(tool, &find_program) {
+                Some((program, args)) => {
+                    item.set_tooltip_text(Some(tool.tip));
+                    let pop = pop.clone();
+                    item.connect_clicked(move |_| {
+                        pop.popdown();
+                        // Se espera en otro hilo: sin recogerlo, el proceso
+                        // quedaría como zombi al cerrarse.
+                        if let Ok(mut child) =
+                            std::process::Command::new(&program).args(&args).spawn()
+                        {
+                            std::thread::spawn(move || {
+                                let _ = child.wait();
+                            });
+                        }
+                    });
+                }
+                None => {
+                    item.set_sensitive(false);
+                    item.set_tooltip_text(Some("No está en esta versión de la ISO"));
+                }
+            }
+            list.append(&item);
         }
     }
-    list.append(&item);
-    let pop = gtk::Popover::builder().child(&list).build();
     gtk::MenuButton::builder()
         .label("Herramientas")
         .popover(&pop)
@@ -952,4 +1093,70 @@ fn summary_view(
     g.add(&back);
     page.add(&g);
     page.upcast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(label: &str) -> &'static Tool {
+        TOOLS
+            .iter()
+            .flat_map(|(_, tools)| tools.iter())
+            .find(|t| t.label.starts_with(label))
+            .unwrap()
+    }
+
+    #[test]
+    fn tools_menu_has_partitions_and_data_recovery() {
+        let sections: Vec<&str> = TOOLS.iter().map(|(s, _)| *s).collect();
+        assert_eq!(sections, ["Particiones", "Recuperar datos"]);
+        let programs: Vec<&str> = TOOLS
+            .iter()
+            .flat_map(|(_, tools)| tools.iter())
+            .map(|t| t.program)
+            .collect();
+        assert_eq!(programs, ["gparted", "testdisk", "photorec", "ddrescue"]);
+    }
+
+    #[test]
+    fn console_tools_open_in_a_terminal_and_missing_ones_are_off() {
+        let all = |p: &str| Some(PathBuf::from("/usr/bin").join(p));
+        let (program, args) = tool_command(tool("GParted"), &all).unwrap();
+        assert_eq!(program, PathBuf::from("/usr/bin/gparted"));
+        assert!(args.is_empty());
+        let (program, args) = tool_command(tool("TestDisk"), &all).unwrap();
+        assert_eq!(program, PathBuf::from("/usr/bin/foot"));
+        assert_eq!(args, [FOOT_FONT, "-e", "/usr/bin/testdisk"]);
+        let (program, args) = tool_command(tool("ddrescue"), &all).unwrap();
+        assert_eq!(program, PathBuf::from("/usr/bin/foot"));
+        assert_eq!(args[1], "-e");
+        assert!(args.len() >= 3);
+        // Otra terminal no recibe opciones de foot.
+        let xterm = |p: &str| (p != "foot").then(|| PathBuf::from("/usr/bin").join(p));
+        let (program, args) = tool_command(tool("PhotoRec"), &xterm).unwrap();
+        assert_eq!(program, PathBuf::from("/usr/bin/xterm"));
+        assert_eq!(args, ["-e", "/usr/bin/photorec"]);
+
+        // Sin terminal, las de consola no se ofrecen; GParted sí.
+        let no_terminal = |p: &str| (!TERMINALS.contains(&p)).then(|| PathBuf::from(p));
+        assert!(tool_command(tool("PhotoRec"), &no_terminal).is_none());
+        assert!(tool_command(tool("GParted"), &no_terminal).is_some());
+        // Sin el programa, tampoco.
+        let nothing = |_: &str| None;
+        assert!(tool_command(tool("GParted"), &nothing).is_none());
+    }
+
+    #[test]
+    fn programs_are_found_in_sbin_too() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mitool"), "").unwrap();
+        let path = std::env::join_paths([dir.path()]).unwrap();
+        assert_eq!(
+            find_program_in("mitool", Some(&path)),
+            Some(dir.path().join("mitool"))
+        );
+        assert_eq!(find_program_in("no-existe-partshield", Some(&path)), None);
+        assert_eq!(find_program_in("no-existe-partshield", None), None);
+    }
 }

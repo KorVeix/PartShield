@@ -55,6 +55,8 @@
   Btrfs whose data fits.
 - Restores single partitions and subvolumes from the command line
   (`partshield restore`, `restore-layout`).
+- Carries a "Tools" menu on the live USB: GParted for partitions, and
+  TestDisk, PhotoRec and ddrescue for data recovery.
 
 **What it doesn't do yet**
 
@@ -180,7 +182,7 @@ a loop device. Read [CONTRIBUTING.md](CONTRIBUTING.md) before contributing.
 ## Roadmap
 
 What's planned for 0.2 (real percentage progress, used-block images, LUKS,
-GParted on the ISO, English interface…) is in [ROADMAP.md](ROADMAP.md).
+English interface…) is in [ROADMAP.md](ROADMAP.md).
 
 ## License
 
