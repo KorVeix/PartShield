@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::cmd::{Cmd, Session};
+use crate::cmd::{Cmd, Phase, Session, TickReader, Ticker};
 use crate::types::{
     Artifact, BackupMode, BackupRequest, Digest, HashAlgo, Hasher, Mode, StreamRef,
 };
@@ -305,9 +305,16 @@ fn write_stream(
         .create_new(true)
         .open(&paths.partial)
         .with_context(|| format!("creando {}", paths.partial.display()))?;
+    // El tamaño de un `btrfs send` no se sabe hasta que termina.
+    let mut tick = s.ticker(Phase::Copy, None);
     let (stream_bytes, compressed_bytes, digest) = s.pipe_out(cmd, |out| {
-        compress_hashed(out, file, opts.zstd_level, opts.hash)
+        let mut out = TickReader {
+            inner: out,
+            tick: &mut tick,
+        };
+        compress_hashed(&mut out, file, opts.zstd_level, opts.hash)
     })?;
+    drop(tick);
     std::fs::rename(&paths.partial, &paths.stream).with_context(|| {
         format!(
             "renombrando {} a {}",
@@ -348,12 +355,23 @@ pub fn delete_subvolume(s: &mut Session, path: &Path) -> Result<()> {
 /// Decompresses a stream file into `w` and returns the digest of the
 /// compressed bytes read.
 pub fn decompress_into(stream: &Path, algo: HashAlgo, w: &mut dyn Write) -> Result<Digest> {
+    decompress_into_ticked(stream, algo, w, &mut Ticker::off())
+}
+
+/// Como `decompress_into`, contando en `tick` los bytes comprimidos leídos.
+pub fn decompress_into_ticked(
+    stream: &Path,
+    algo: HashAlgo,
+    w: &mut dyn Write,
+    tick: &mut Ticker,
+) -> Result<Digest> {
     // La ruta puede venir de un informe: con la sandbox, nunca un disco real.
     crate::cmd::guard_path(stream)?;
     let file = File::open(stream).with_context(|| format!("abriendo {}", stream.display()))?;
     let mut reader = HashingReader {
         inner: io::BufReader::new(file),
         hasher: Hasher::new(algo),
+        tick,
     };
     let mut dec = zstd::Decoder::with_buffer(&mut reader)?;
     io::copy(&mut dec, w).context("descomprimiendo el stream")?;
@@ -364,9 +382,11 @@ pub fn decompress_into(stream: &Path, algo: HashAlgo, w: &mut dyn Write) -> Resu
 }
 
 /// Comprueba el hash de un archivo antes de usarlo.
-pub(crate) fn check_digest(r: &StreamRef) -> Result<()> {
+pub(crate) fn check_digest(s: &Session, r: &StreamRef) -> Result<()> {
     if let Some(want) = &r.digest {
-        let got = Digest::of_file(want.algo, &r.path)?;
+        s.note(format!("comprobando el hash de {}", r.path.display()));
+        let len = std::fs::metadata(&r.path).map(|m| m.len()).ok();
+        let got = Digest::of_file_ticked(want.algo, &r.path, &mut s.ticker(Phase::CheckFile, len))?;
         if got != *want {
             bail!(
                 "{} está dañado: {got}, se esperaba {want}",
@@ -412,20 +432,22 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-struct HashingReader<R> {
+struct HashingReader<'a, R> {
     inner: R,
     hasher: Hasher,
+    tick: &'a mut Ticker,
 }
 
-impl<R: Read> Read for HashingReader<R> {
+impl<R: Read> Read for HashingReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.hasher.update(&buf[..n]);
+        self.tick.add(n as u64);
         Ok(n)
     }
 }
 
-impl<R: io::BufRead> io::BufRead for HashingReader<R> {
+impl<R: io::BufRead> io::BufRead for HashingReader<'_, R> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         self.inner.fill_buf()
     }
@@ -435,6 +457,7 @@ impl<R: io::BufRead> io::BufRead for HashingReader<R> {
             self.hasher.update(&buf[..amt]);
         }
         self.inner.consume(amt);
+        self.tick.add(amt as u64);
     }
 }
 
@@ -472,9 +495,11 @@ mod tests {
             digest: Some(Digest::of_file(HashAlgo::Blake3, &path).unwrap()),
             ..StreamRef::plain(path.clone())
         };
-        check_digest(&good).unwrap();
+        check_digest(&Session::new(false), &good).unwrap();
         std::fs::write(&path, b"hola!").unwrap();
-        let err = check_digest(&good).unwrap_err().to_string();
+        let err = check_digest(&Session::new(false), &good)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("dañado"), "{err}");
     }
 

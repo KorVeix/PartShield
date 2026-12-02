@@ -111,8 +111,20 @@ pub fn compare_metadata(expected: &Path, actual: &Path) -> Result<MetadataCompar
 /// difference, including files that cannot be read (e.g. EIO from a bad
 /// checksum on the copy).
 pub fn compare_content(expected: &Path, actual: &Path, files: &[FileRef]) -> Comparison {
+    compare_content_ticked(expected, actual, files, &mut crate::cmd::Ticker::off())
+}
+
+/// Como `compare_content`, contando en `tick` el tamaño de cada archivo ya
+/// comparado.
+pub fn compare_content_ticked(
+    expected: &Path,
+    actual: &Path,
+    files: &[FileRef],
+    tick: &mut crate::cmd::Ticker,
+) -> Comparison {
     let mut cmp = Comparison::default();
     for f in files {
+        tick.add(f.size);
         cmp.entries += 1;
         cmp.files += 1;
         cmp.bytes += f.size;

@@ -7,6 +7,7 @@
 
 mod basic;
 mod model;
+mod progress;
 mod restore;
 mod restore_ui;
 
@@ -833,6 +834,7 @@ fn copy_page(
                 } else {
                     HashAlgo::Blake3
                 },
+                bytes: None,
             };
             nav.push(&progress_page(&app, &nav, &src.label, job, opts));
         });
@@ -906,7 +908,7 @@ fn progress_page(
             let buf = log.buffer();
             let mut added = false;
             while let Ok(line) = rx.try_recv() {
-                buf.insert(&mut buf.end_iter(), &format!("$ {line}\n"));
+                buf.insert(&mut buf.end_iter(), &progress::log_line(&line));
                 added = true;
             }
             if added {

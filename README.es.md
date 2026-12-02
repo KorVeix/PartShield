@@ -33,9 +33,7 @@
 > **Alfa.** No uses todavía PartShield como única copia. Antes de copiar una
 > partición NTFS, apaga Windows del todo (`shutdown /s /t 0`): la hibernación
 > y el inicio rápido dejan el NTFS sin cerrar, y PartShield no dará esa copia
-> por comprobada. La barra de progreso avanza por particiones, no por bytes:
-> durante una copia grande se queda quieta mucho rato mientras PartShield
-> trabaja.
+> por comprobada.
 
 **Qué hace hoy**
 
@@ -57,7 +55,10 @@
 
 **Qué no hace todavía**
 
-- **Progreso real.** Aún no hay porcentaje por bytes ni tiempo restante.
+- **Progreso en todos los pasos.** La barra cuenta bytes al copiar, al
+  restaurar y al comparar, pero no durante `fsck`, `btrfs check` y
+  `btrfs scrub`: ahí espera. El tamaño de un `btrfs send` no se sabe de
+  antemano, así que ese tramo se estima por el espacio usado.
 - **Imágenes de bloques usados.** La copia sector a sector copia también el
   espacio libre: un NTFS medio vacío tarda lo mismo que uno lleno.
 - **Desbloquear LUKS.** Una partición cifrada se copia tal cual, cifrada, y

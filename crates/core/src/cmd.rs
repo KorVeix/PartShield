@@ -7,6 +7,9 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -142,11 +145,120 @@ fn quote(s: &OsString) -> String {
     }
 }
 
+/// Cómo empieza una línea de `Session::progress` que no es un comando.
+pub const NOTE_PREFIX: &str = "# ";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CommandRecord {
     pub command: String,
     pub exit_code: Option<i32>,
     pub duration_ms: u128,
+}
+
+/// Qué se está haciendo mientras avanzan los bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Leer el origen y escribir la copia.
+    Copy,
+    /// Releer un archivo de la copia para comprobar su hash.
+    CheckFile,
+    /// Escribir la copia: en el temporal de comprobación o en su sitio.
+    Restore,
+    /// Comparar el contenido restaurado con el original.
+    Compare,
+}
+
+/// Avance por bytes de una operación larga. `total` falta cuando no se
+/// puede saber de antemano (el tamaño de un `btrfs send`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub phase: Phase,
+    pub done: u64,
+    pub total: Option<u64>,
+}
+
+/// Varias operaciones seguidas de la misma fase contadas como una sola:
+/// los contadores que se abran mientras dure suman aquí.
+#[derive(Debug)]
+struct Span {
+    phase: Phase,
+    total: Option<u64>,
+    done: Arc<AtomicU64>,
+}
+
+/// Cuenta los bytes de una operación y los manda a quien escuche, como
+/// mucho unas diez veces por segundo. Sin nadie escuchando no hace nada.
+pub struct Ticker {
+    tx: Option<Sender<Progress>>,
+    phase: Phase,
+    total: Option<u64>,
+    /// Bytes de esta operación.
+    own: u64,
+    /// Con un tramo abierto, el contador común.
+    shared: Option<Arc<AtomicU64>>,
+    last: Option<Instant>,
+}
+
+/// Cada cuánto se manda el avance.
+const TICK: std::time::Duration = std::time::Duration::from_millis(100);
+
+impl Ticker {
+    /// Un contador que no avisa a nadie.
+    pub fn off() -> Self {
+        Self {
+            tx: None,
+            phase: Phase::Copy,
+            total: None,
+            own: 0,
+            shared: None,
+            last: None,
+        }
+    }
+
+    pub fn add(&mut self, bytes: u64) {
+        self.own += bytes;
+        if let Some(shared) = &self.shared {
+            shared.fetch_add(bytes, Ordering::Relaxed);
+        }
+        if self.last.map_or(true, |t| t.elapsed() >= TICK) {
+            self.send();
+        }
+    }
+
+    fn send(&mut self) {
+        let Some(tx) = &self.tx else { return };
+        let done = match &self.shared {
+            Some(shared) => shared.load(Ordering::Relaxed),
+            None => self.own,
+        };
+        let _ = tx.send(Progress {
+            phase: self.phase,
+            done,
+            total: self.total,
+        });
+        self.last = Some(Instant::now());
+    }
+}
+
+impl Drop for Ticker {
+    /// El último valor se manda siempre, aunque la operación falle.
+    fn drop(&mut self) {
+        self.send();
+    }
+}
+
+/// Lector que cuenta lo que pasa por él.
+pub struct TickReader<'a, R> {
+    pub inner: R,
+    pub tick: &'a mut Ticker,
+}
+
+impl<R: Read> Read for TickReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.tick.add(n as u64);
+        Ok(n)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -157,6 +269,9 @@ pub struct Session {
     /// Si está, recibe cada comando antes de lanzarlo (la interfaz lo
     /// muestra en vivo). Un receptor cerrado no detiene nada.
     pub progress: Option<std::sync::mpsc::Sender<String>>,
+    /// Si está, recibe el avance por bytes de las operaciones largas.
+    pub bytes: Option<Sender<Progress>>,
+    spans: Vec<Span>,
 }
 
 impl Session {
@@ -165,6 +280,52 @@ impl Session {
             records: Vec::new(),
             echo,
             progress: None,
+            bytes: None,
+            spans: Vec::new(),
+        }
+    }
+
+    /// Contador de bytes de una operación de `phase`. Dentro de un tramo
+    /// abierto de esa fase suma al total del tramo y `total` no cuenta.
+    pub fn ticker(&self, phase: Phase, total: Option<u64>) -> Ticker {
+        let span = self.spans.iter().rev().find(|sp| sp.phase == phase);
+        let mut t = Ticker {
+            tx: self.bytes.clone(),
+            phase,
+            total: span.map_or(total, |sp| sp.total),
+            own: 0,
+            shared: span.map(|sp| sp.done.clone()),
+            last: None,
+        };
+        t.send();
+        t
+    }
+
+    /// Abre un tramo: hasta `close_span`, las operaciones de `phase`
+    /// cuentan como una sola de `total` bytes.
+    pub fn open_span(&mut self, phase: Phase, total: Option<u64>) {
+        self.spans.push(Span {
+            phase,
+            total,
+            done: Arc::new(AtomicU64::new(0)),
+        });
+    }
+
+    pub fn close_span(&mut self, phase: Phase) {
+        if let Some(i) = self.spans.iter().rposition(|sp| sp.phase == phase) {
+            self.spans.remove(i);
+        }
+    }
+
+    /// Algo que se hace sin lanzar ningún programa (leer un disco, calcular
+    /// un hash): la interfaz lo enseña entre los comandos, con `#` delante.
+    /// No queda en el informe, que solo guarda comandos.
+    pub fn note(&self, text: impl AsRef<str>) {
+        if self.echo {
+            eprintln!("# {}", text.as_ref());
+        }
+        if let Some(tx) = &self.progress {
+            let _ = tx.send(format!("{NOTE_PREFIX}{}", text.as_ref()));
         }
     }
 
@@ -441,6 +602,64 @@ mod tests {
             )
             .unwrap();
         assert_eq!(got, "fin\n");
+    }
+
+    #[test]
+    fn ticker_reports_first_and_last_value_and_spans_add_up() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = Session::new(false);
+        s.bytes = Some(tx);
+        {
+            let mut t = s.ticker(Phase::Copy, Some(10));
+            t.add(4);
+            t.add(6);
+        }
+        let got: Vec<Progress> = rx.try_iter().collect();
+        assert_eq!(got.first().unwrap().done, 0);
+        assert_eq!(
+            *got.last().unwrap(),
+            Progress {
+                phase: Phase::Copy,
+                done: 10,
+                total: Some(10)
+            }
+        );
+        assert!(got.windows(2).all(|w| w[0].done <= w[1].done));
+
+        // Dos archivos de 5 y 7 bytes dentro de un tramo de 12: el segundo
+        // sigue donde acabó el primero, y la otra fase no se mezcla.
+        s.open_span(Phase::CheckFile, Some(12));
+        s.ticker(Phase::CheckFile, Some(5)).add(5);
+        s.ticker(Phase::Restore, Some(3)).add(3);
+        s.ticker(Phase::CheckFile, Some(7)).add(7);
+        s.close_span(Phase::CheckFile);
+        s.ticker(Phase::CheckFile, Some(2)).add(2);
+        let got: Vec<Progress> = rx.try_iter().collect();
+        let check: Vec<(u64, Option<u64>)> = got
+            .iter()
+            .filter(|p| p.phase == Phase::CheckFile)
+            .map(|p| (p.done, p.total))
+            .collect();
+        assert!(check.contains(&(5, Some(12))), "{check:?}");
+        assert!(check.contains(&(12, Some(12))), "{check:?}");
+        assert_eq!(*check.last().unwrap(), (2, Some(2)));
+        assert!(got.contains(&Progress {
+            phase: Phase::Restore,
+            done: 3,
+            total: Some(3)
+        }));
+    }
+
+    #[test]
+    fn notes_reach_the_listener_marked_and_are_not_recorded() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = Session::new(false);
+        s.progress = Some(tx);
+        s.note("comprobando el hash de x.zst");
+        s.run(Cmd::new("true")).unwrap();
+        let got: Vec<String> = rx.try_iter().collect();
+        assert_eq!(got, ["# comprobando el hash de x.zst", "true"]);
+        assert_eq!(s.records.len(), 1);
     }
 
     #[test]

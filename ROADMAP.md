@@ -44,8 +44,10 @@ everything else in an advanced mode.
 Scope of 0.1 is frozen. Everything below is planned and not started in
 `master`, unless noted.
 
-1. **Real progress**: percentage by bytes and time left. Today the bar
-   advances per partition and sits still during a large copy.
+1. **Real progress**: done for copying, restoring, comparing and for the
+   check of the backup files before a restore (percentage by bytes, speed
+   and time left). Still without byte progress: `fsck`, `btrfs check` and
+   `btrfs scrub`; and the advanced-mode backup screen.
 2. **Used-block images** for NTFS, ext4 and the rest, instead of copying free
    space.
 3. **LUKS unlocking** from the GUI, so the filesystem inside is backed up and
@@ -147,8 +149,8 @@ it first with GParted.
   - NTFS, EFI and the rest as an image of used blocks only (today the whole
     partition is copied, free space included).
   - Each partition is verified by restoring it.
-- **Progress bar** with a real percentage. Today it advances per part (copy
-  and verification); on a large sector-by-sector image it sits still until
-  the copy finishes.
+- **Progress bar**: byte progress during `btrfs scrub` (poll
+  `btrfs scrub status`) and the structure checks, the only steps that still
+  don't move the bar.
 - GParted and Xwayland on the ISO (the button already exists and turns on
   when GParted is installed).

@@ -189,12 +189,21 @@ impl std::fmt::Display for Digest {
 
 impl Digest {
     pub fn of_file(algo: HashAlgo, path: &Path) -> Result<Self> {
+        Self::of_file_ticked(algo, path, &mut crate::cmd::Ticker::off())
+    }
+
+    /// Como `of_file`, contando en `tick` los bytes leídos.
+    pub fn of_file_ticked(
+        algo: HashAlgo,
+        path: &Path,
+        tick: &mut crate::cmd::Ticker,
+    ) -> Result<Self> {
         use anyhow::Context;
         crate::cmd::guard_path(path)?;
-        let mut f =
+        let f =
             std::fs::File::open(path).with_context(|| format!("abriendo {}", path.display()))?;
         let mut h = Hasher::new(algo);
-        io::copy(&mut f, &mut h)?;
+        io::copy(&mut crate::cmd::TickReader { inner: f, tick }, &mut h)?;
         Ok(h.finalize())
     }
 }
