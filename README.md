@@ -47,7 +47,9 @@
   read-only mount and comparison with the original. A whole-disk image is
   checked partition by partition.
 - Warns about unclosed NTFS and BitLocker before copying, and never reports
-  those backups as verified.
+  those backups as verified. Same for an ext3 or ext4 that wasn't closed
+  (Linux hibernated or powered off the hard way): a warning, a faithful copy,
+  and an amber result instead of a red one.
 - Restores a whole disk from the GUI: pick the backup, pick the disk, and
   confirm with the disk's model and serial number. It works for a backup
   made partition by partition and for a whole disk in a single file, also
