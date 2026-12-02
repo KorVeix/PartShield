@@ -969,7 +969,7 @@ fn result_view(nav: &adw::NavigationView, report: &Report, path: &std::path::Pat
             format!("Falló: {e}"),
         ),
         (Verdict::Valid, _) => (
-            "emblem-ok-symbolic",
+            "object-select-symbolic",
             "Copia válida",
             "success",
             "Se ha restaurado, montado y comparado con el original sin diferencias.".to_string(),
@@ -1096,7 +1096,7 @@ fn status_row(title: &str, detail: &str, ok: bool) -> adw::ActionRow {
     let row = plain_row(title, detail);
     row.set_subtitle_selectable(true);
     let icon = gtk::Image::from_icon_name(if ok {
-        "emblem-ok-symbolic"
+        "object-select-symbolic"
     } else {
         "dialog-warning-symbolic"
     });
