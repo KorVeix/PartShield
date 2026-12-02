@@ -284,6 +284,48 @@ pub fn welcome_dialog(advanced: &gtk::Switch) -> adw::Dialog {
     dialog
 }
 
+#[cfg(test)]
+mod welcome_tests {
+    use super::*;
+
+    #[test]
+    fn welcome_is_in_english_and_offers_normal_and_advanced_mode() {
+        let w = &WELCOME;
+        assert_eq!(w.normal.0, "Normal mode");
+        assert_eq!(w.advanced.0, "Advanced mode");
+        // Qué hace, cómo se usa (copiar, leer el resultado, restaurar) y
+        // que restaurar borra el disco.
+        assert!(w.what.contains("backs up") && w.what.contains("restored"));
+        assert!(w.steps[0].starts_with("Back up"));
+        assert!(w.steps[2].starts_with("Restore") && w.steps[2].contains("erased"));
+        // Nada en español salvo los nombres de los botones que señala.
+        let all = [
+            w.title,
+            w.what,
+            w.how_title,
+            w.steps[0],
+            w.steps[1],
+            w.steps[2],
+            w.choose,
+            w.normal.0,
+            w.normal.1,
+            w.advanced.0,
+            w.advanced.1,
+        ]
+        .join(" ");
+        for spanish in ["copia", "disco", "particiones", "restaurar", "modo"] {
+            assert!(
+                !all.to_lowercase().contains(spanish),
+                "queda español: {spanish}"
+            );
+        }
+        for named in ["Hacer copia", "Restaurar"] {
+            assert!(w.language.contains(named));
+        }
+        assert!(w.later.contains("Avanzado"));
+    }
+}
+
 /// El logo (assets/logo.svg), dibujado al doble de tamaño para pantallas
 /// HiDPI. Sin el cargador SVG de gdk-pixbuf, un icono genérico.
 fn logo(size: i32) -> gtk::Image {
@@ -1087,46 +1129,4 @@ fn summary_view(
     g.add(&back);
     page.add(&g);
     page.upcast()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn welcome_is_in_english_and_offers_normal_and_advanced_mode() {
-        let w = &WELCOME;
-        assert_eq!(w.normal.0, "Normal mode");
-        assert_eq!(w.advanced.0, "Advanced mode");
-        // Qué hace, cómo se usa (copiar, leer el resultado, restaurar) y
-        // que restaurar borra el disco.
-        assert!(w.what.contains("backs up") && w.what.contains("restored"));
-        assert!(w.steps[0].starts_with("Back up"));
-        assert!(w.steps[2].starts_with("Restore") && w.steps[2].contains("erased"));
-        // Nada en español salvo los nombres de los botones que señala.
-        let all = [
-            w.title,
-            w.what,
-            w.how_title,
-            w.steps[0],
-            w.steps[1],
-            w.steps[2],
-            w.choose,
-            w.normal.0,
-            w.normal.1,
-            w.advanced.0,
-            w.advanced.1,
-        ]
-        .join(" ");
-        for spanish in ["copia", "disco", "particiones", "restaurar", "modo"] {
-            assert!(
-                !all.to_lowercase().contains(spanish),
-                "queda español: {spanish}"
-            );
-        }
-        for named in ["Hacer copia", "Restaurar"] {
-            assert!(w.language.contains(named));
-        }
-        assert!(w.later.contains("Avanzado"));
-    }
 }
