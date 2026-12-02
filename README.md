@@ -111,6 +111,10 @@ At the end you get one of three answers:
 The **Advanced** switch shows everything else: superblock, features, which
 backup modes are safe, subvolumes, and every command that runs.
 
+"Salir a la consola" closes the interface and leaves you at a text console.
+To open it again, type `partshield-gui` there. Don't leave, and don't switch
+consoles, during a backup or a restore: wait for it to finish.
+
 ## How it verifies
 
 Every backup goes through five steps. It is **valid** only if all five pass.

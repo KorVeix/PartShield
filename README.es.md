@@ -108,6 +108,10 @@ Al final, una de tres respuestas:
 El interruptor **Avanzado** enseña todo lo demás: superbloque, features,
 modos de copia seguros, subvolúmenes y cada comando que se ejecuta.
 
+«Salir a la consola» cierra la interfaz y te deja en una consola de texto.
+Para volver a abrirla, escribe allí `partshield-gui`. No salgas ni cambies
+de consola durante una copia o una restauración: espera a que termine.
+
 ## Cómo comprueba
 
 Cada copia pasa cinco pasos. Solo es **válida** si pasan los cinco.
