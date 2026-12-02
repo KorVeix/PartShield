@@ -24,6 +24,8 @@ pub const CSS: &str = "
 .hero-title { font-size: 2.4em; font-weight: 800; }
 .action-card { padding: 28px 24px; }
 .action-card .card-title { font-size: 1.35em; font-weight: 700; }
+.action-card.compact { padding: 14px 16px; }
+.action-card.compact .card-title { font-size: 1.15em; }
 .action-card.primary { background-color: @accent_bg_color; color: @accent_fg_color; }
 .action-card.primary:hover { background-image: image(alpha(currentColor, 0.08)); }
 .action-card.primary .dim-label { opacity: 0.85; }
@@ -35,7 +37,12 @@ pub const CSS: &str = "
 
 // ------------------------------------------------------------------ inicio
 
-pub fn home_page(app: &adw::Application, nav: &adw::NavigationView) -> adw::NavigationPage {
+/// La pantalla de inicio y su interruptor «Avanzado», que también mueve la
+/// bienvenida.
+pub fn home_page(
+    app: &adw::Application,
+    nav: &adw::NavigationView,
+) -> (adw::NavigationPage, gtk::Switch) {
     let toolbar = adw::ToolbarView::new();
     let head = header(app);
     head.pack_start(&tools_button());
@@ -114,11 +121,210 @@ pub fn home_page(app: &adw::Application, nav: &adw::NavigationView) -> adw::Navi
         let (app, nav) = (app.clone(), nav.clone());
         restore.connect_clicked(move |_| nav.push(&crate::restore_ui::restore_page(&app, &nav)));
     }
-    adw::NavigationPage::builder()
+    let page = adw::NavigationPage::builder()
         .title("PartShield")
         .tag("inicio")
         .child(&toolbar)
-        .build()
+        .build();
+    (page, advanced)
+}
+
+// -------------------------------------------------------------- bienvenida
+
+/// Los textos de la bienvenida. En inglés: es lo primero que ve quien
+/// arranca el USB, y el resto de la interfaz aún está solo en español.
+pub struct Welcome {
+    pub title: &'static str,
+    pub what: &'static str,
+    pub how_title: &'static str,
+    pub steps: [&'static str; 3],
+    pub language: &'static str,
+    pub choose: &'static str,
+    /// (título, explicación) de cada camino.
+    pub normal: (&'static str, &'static str),
+    pub advanced: (&'static str, &'static str),
+    pub later: &'static str,
+}
+
+pub const WELCOME: Welcome = Welcome {
+    title: "Welcome to PartShield",
+    what: "PartShield backs up a whole disk, or just the partitions you choose, to another \
+           drive. A backup is only called good after it has been restored to scratch space, \
+           checked and compared with the original.",
+    how_title: "How to use it",
+    steps: [
+        "Back up: choose what to copy and where to save it, then start. One bar shows the \
+         progress.",
+        "Read the result: green means verified, amber means not fully verified, red means \
+         don\u{2019}t trust that backup.",
+        "Restore: choose a backup and the disk to write it to, and confirm with that \
+         disk\u{2019}s serial number. Everything on that disk is erased.",
+    ],
+    language: "The rest of the interface is in Spanish for now: \u{201c}Hacer copia\u{201d} \
+               is Back up and \u{201c}Restaurar\u{201d} is Restore.",
+    choose: "How do you want to work?",
+    normal: ("Normal mode", "Three steps and safe defaults. Recommended."),
+    advanced: (
+        "Advanced mode",
+        "Also shows the superblock, the backup modes, the subvolumes and every command \
+         that runs.",
+    ),
+    later: "You can change this at any time with the \u{201c}Avanzado\u{201d} switch at the \
+            top of the home screen.",
+};
+
+/// La bienvenida que sale al arrancar: qué hace PartShield, cómo se usa y
+/// dos caminos, modo normal y modo avanzado. Elegir uno pone el interruptor
+/// «Avanzado» de la pantalla de inicio y cierra.
+pub fn welcome_dialog(advanced: &gtk::Switch) -> adw::Dialog {
+    let w = &WELCOME;
+    let dialog = adw::Dialog::builder()
+        .title("PartShield")
+        .content_width(660)
+        .build();
+
+    let wrapped = |text: &str| {
+        let l = gtk::Label::new(Some(text));
+        l.set_wrap(true);
+        l.set_xalign(0.0);
+        l
+    };
+    let title = gtk::Label::new(Some(w.title));
+    title.add_css_class("title-1");
+    let what = wrapped(w.what);
+    what.set_justify(gtk::Justification::Center);
+    what.set_xalign(0.5);
+
+    let how = gtk::Label::new(Some(w.how_title));
+    how.add_css_class("heading");
+    how.set_xalign(0.0);
+    how.set_margin_top(6);
+    let steps = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    for (i, text) in w.steps.iter().enumerate() {
+        let n = gtk::Label::new(Some(&format!("{}.", i + 1)));
+        n.add_css_class("heading");
+        n.set_valign(gtk::Align::Start);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.append(&n);
+        let t = wrapped(text);
+        t.set_hexpand(true);
+        row.append(&t);
+        steps.append(&row);
+    }
+    let language = wrapped(w.language);
+    language.add_css_class("dim-label");
+
+    let choose = gtk::Label::new(Some(w.choose));
+    choose.add_css_class("heading");
+    choose.set_margin_top(6);
+    let normal = action_card("emblem-ok-symbolic", w.normal.0, w.normal.1);
+    normal.add_css_class("primary");
+    let expert = action_card("preferences-system-symbolic", w.advanced.0, w.advanced.1);
+    // Más bajas que las del inicio: la bienvenida tiene que caber entera
+    // en la pantalla de un portátil.
+    for card in [&normal, &expert] {
+        card.add_css_class("compact");
+        if let Some(icon) = card
+            .child()
+            .and_then(|b| b.first_child())
+            .and_downcast::<gtk::Image>()
+        {
+            icon.set_pixel_size(28);
+        }
+    }
+    let cards = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(18)
+        .homogeneous(true)
+        .build();
+    cards.append(&normal);
+    cards.append(&expert);
+    let later = wrapped(w.later);
+    later.add_css_class("dim-label");
+    later.add_css_class("caption");
+    later.set_justify(gtk::Justification::Center);
+    later.set_xalign(0.5);
+
+    let col = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .margin_top(4)
+        .margin_bottom(18)
+        .margin_start(24)
+        .margin_end(24)
+        .build();
+    col.append(&logo(48));
+    col.append(&title);
+    col.append(&what);
+    col.append(&how);
+    col.append(&steps);
+    col.append(&language);
+    col.append(&choose);
+    col.append(&later);
+    col.append(&cards);
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+    toolbar.set_content(Some(
+        &gtk::ScrolledWindow::builder()
+            .child(&col)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .build(),
+    ));
+    dialog.set_child(Some(&toolbar));
+
+    for (button, on) in [(&normal, false), (&expert, true)] {
+        let (dialog, advanced) = (dialog.clone(), advanced.clone());
+        button.connect_clicked(move |_| {
+            advanced.set_active(on);
+            dialog.close();
+        });
+    }
+    dialog.set_default_widget(Some(&normal));
+    dialog
+}
+
+#[cfg(test)]
+mod welcome_tests {
+    use super::*;
+
+    #[test]
+    fn welcome_is_in_english_and_offers_normal_and_advanced_mode() {
+        let w = &WELCOME;
+        assert_eq!(w.normal.0, "Normal mode");
+        assert_eq!(w.advanced.0, "Advanced mode");
+        // Qué hace, cómo se usa (copiar, leer el resultado, restaurar) y
+        // que restaurar borra el disco.
+        assert!(w.what.contains("backs up") && w.what.contains("restored"));
+        assert!(w.steps[0].starts_with("Back up"));
+        assert!(w.steps[2].starts_with("Restore") && w.steps[2].contains("erased"));
+        // Nada en español salvo los nombres de los botones que señala.
+        let all = [
+            w.title,
+            w.what,
+            w.how_title,
+            w.steps[0],
+            w.steps[1],
+            w.steps[2],
+            w.choose,
+            w.normal.0,
+            w.normal.1,
+            w.advanced.0,
+            w.advanced.1,
+        ]
+        .join(" ");
+        for spanish in ["copia", "disco", "particiones", "restaurar", "modo"] {
+            assert!(
+                !all.to_lowercase().contains(spanish),
+                "queda español: {spanish}"
+            );
+        }
+        for named in ["Hacer copia", "Restaurar"] {
+            assert!(w.language.contains(named));
+        }
+        assert!(w.later.contains("Avanzado"));
+    }
 }
 
 /// El logo (assets/logo.svg), dibujado al doble de tamaño para pantallas

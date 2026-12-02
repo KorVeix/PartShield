@@ -26,7 +26,7 @@
   <img src="assets/capturas/inicio.png" width="720" alt="PartShield home screen">
 </p>
 
-<p align="center"><sub>The interface is in Spanish for now; English is on the <a href="ROADMAP.md">roadmap</a>.</sub></p>
+<p align="center"><sub>The interface is in Spanish for now, with a welcome screen in English that explains how to use it; full English is on the <a href="ROADMAP.md">roadmap</a>.</sub></p>
 
 ---
 

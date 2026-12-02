@@ -14,6 +14,8 @@ everything else in an advanced mode.
 
 - Home screen with "Back up" and "Restore", an "Advanced" switch and a
   "Tools" menu.
+- A welcome dialog in English at start-up: what PartShield does, how to use
+  it, and a choice between normal and advanced mode.
 - Simple backup: whole disk or partitions with checkboxes, destination on
   another disk, one progress bar, and a green, amber or red result.
 - Whole disk: partition table (`sfdisk --dump`) plus each partition; Btrfs
