@@ -53,6 +53,8 @@
   cuyos datos caben.
 - Restaura particiones y subvolúmenes sueltos desde la línea de órdenes
   (`partshield restore`, `restore-layout`).
+- Lleva un menú «Herramientas» en el USB: GParted para las particiones, y
+  TestDisk, PhotoRec y ddrescue para recuperar datos.
 
 **Qué no hace todavía**
 
@@ -173,8 +175,8 @@ no sea un loop device. Antes de contribuir, lee [CONTRIBUTING.md](CONTRIBUTING.m
 
 ## Hoja de ruta
 
-Lo que viene (restaurar desde la interfaz, porcentaje real, LUKS, GParted en
-la ISO, interfaz en inglés…) está en [ROADMAP.md](ROADMAP.md) (en inglés).
+Lo que viene (porcentaje real, LUKS, interfaz en inglés…) está en
+[ROADMAP.md](ROADMAP.md) (en inglés).
 
 ## Licencia
 

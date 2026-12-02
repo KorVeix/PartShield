@@ -12,6 +12,8 @@ if [ -t 1 ] && [ -z "${PARTSHIELD_WELCOMED:-}" ]; then
   Interfaz gráfica: sudo systemctl start partshield-gui   (Alt+F7 / Alt+F1)
 
   Herramientas: ddrescue, testdisk, photorec, smartctl, nvme, sgdisk, cryptsetup.
+  GParted, TestDisk, PhotoRec y ddrescue están también en el menú
+  «Herramientas» de la interfaz.
   https://partshield.io
 
 TXT

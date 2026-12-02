@@ -57,6 +57,12 @@ hicolor-icon-theme
 xkb-data
 dbus-user-session
 
+# Herramientas del menú de la interfaz. GParted (GTK 3) corre en Wayland
+# dentro de cage, sin Xwayland, y como root porque la interfaz ya lo es.
+gparted
+# Terminal para las herramientas de consola (TestDisk, PhotoRec, ddrescue).
+foot
+
 # Recuperación y diagnóstico
 gddrescue
 testdisk
