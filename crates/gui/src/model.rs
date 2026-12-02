@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use anyhow::{anyhow, bail, Context, Result};
-use partshield_core::cmd::{Cmd, CommandRecord, Progress, Session};
+use partshield_core::cmd::{Cmd, CommandRecord, Progress, ProgressSink, Session};
 use partshield_core::detect::devices::{self, Disk, Volume};
 use partshield_core::detect::modes::{assess_with_kernel, KernelFeatures};
 use partshield_core::detect::superblock::SuperblockCopies;
@@ -324,7 +324,7 @@ pub struct JobOptions {
     pub zstd_level: i32,
     pub hash: HashAlgo,
     /// Quién recibe el avance por bytes, si alguien lo quiere.
-    pub bytes: Option<Sender<Progress>>,
+    pub bytes: Option<ProgressSink>,
 }
 
 /// Etiqueta estable de un subvolumen: su ruta, con `/` cambiado por `_`.
@@ -652,6 +652,9 @@ pub enum PlanEvent {
     Command(String),
     /// Bytes que lleva la parte en curso.
     Bytes(Progress),
+    /// La parte `index` es un Btrfs que no admite `btrfs send` y se copia
+    /// entero, sector a sector: su barra es la de una partición cualquiera.
+    SectorBySector(usize),
     /// Ha terminado la parte `index`.
     Done(usize, Box<PartResult>),
     /// Tabla de particiones guardada (o por qué no).
@@ -718,19 +721,22 @@ pub fn run_plan(
                 }
             })
         };
-        let (btx, brx) = std::sync::mpsc::channel::<Progress>();
-        let bfwd = {
+        // El avance va por el mismo canal que el resto de eventos y desde
+        // este mismo hilo: llega en orden, sin cruzarse con el cambio de
+        // parte.
+        let bytes = {
             let events = events.clone();
-            std::thread::spawn(move || {
-                for p in brx {
-                    let _ = events.send(PlanEvent::Bytes(p));
-                }
+            ProgressSink::new(move |p| {
+                let _ = events.send(PlanEvent::Bytes(p));
             })
         };
         let mut default_subvolume = None;
-        let r = run_item(item, dest, tx, btx, &mut default_subvolume).map_err(|e| format!("{e:#}"));
+        let on_raw = || {
+            let _ = events.send(PlanEvent::SectorBySector(i));
+        };
+        let r = run_item(item, dest, tx, bytes, &on_raw, &mut default_subvolume)
+            .map_err(|e| format!("{e:#}"));
         let _ = fwd.join();
-        let _ = bfwd.join();
         parts.push(Some(set_part(item, &r, default_subvolume)));
         let _ = events.send(PlanEvent::Done(i, Box::new(r)));
     }
@@ -810,7 +816,8 @@ fn run_item(
     item: &PlanItem,
     dest: &Destination,
     tx: Sender<String>,
-    bytes: Sender<Progress>,
+    bytes: ProgressSink,
+    on_raw_fallback: &dyn Fn(),
     default_subvolume: &mut Option<String>,
 ) -> Result<(Report, PathBuf)> {
     let opts = JobOptions {
@@ -829,6 +836,7 @@ fn run_item(
     let allowed = |m: Mode| info.modes.iter().any(|a| a.mode == m && a.allowed);
     if !allowed(Mode::Send) {
         if allowed(Mode::Raw) {
+            on_raw_fallback();
             return run_job(&raw, &opts, tx);
         }
         bail!("ningún modo de copia es seguro para este Btrfs; míralo en el modo avanzado");
@@ -1305,11 +1313,21 @@ mod tests {
         let mut set_path = None;
         let mut part = 0;
         let mut bytes = Vec::new();
+        // El avance llega en orden con el resto de eventos: ningún byte de
+        // una parte después de que haya terminado.
+        let mut open = false;
         for ev in rx.try_iter() {
             match ev {
-                PlanEvent::Part(i) => part = i,
-                PlanEvent::Bytes(p) => bytes.push((part, p)),
+                PlanEvent::Part(i) => {
+                    part = i;
+                    open = true;
+                }
+                PlanEvent::Bytes(p) => {
+                    assert!(open, "bytes fuera de una parte: {p:?}");
+                    bytes.push((part, p));
+                }
                 PlanEvent::Done(_, r) => {
+                    open = false;
                     if r.as_ref().as_ref().is_ok_and(|(rep, _)| {
                         rep.error.is_none() && rep.verdict() == Verdict::Valid
                     }) {
@@ -1357,6 +1375,17 @@ mod tests {
                     "Btrfs: {phase:?}"
                 );
             }
+            // Comparar cada subvolumen (@ y @home) es una de dos.
+            let compared: std::collections::BTreeSet<_> = bytes
+                .iter()
+                .filter(|(i, p)| *i == 1 && p.phase == Phase::Compare)
+                .filter_map(|(_, p)| p.step)
+                .collect();
+            assert_eq!(
+                compared.into_iter().collect::<Vec<_>>(),
+                [(0, 2), (1, 2)],
+                "serie de comparación"
+            );
             for part in [0, 1] {
                 for phase in [Phase::Copy, Phase::Restore] {
                     let seen: Vec<u64> = bytes

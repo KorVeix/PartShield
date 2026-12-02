@@ -467,6 +467,84 @@ fn raw_image_of_unclean_ext_is_never_valid_nor_invalid() {
     }
 }
 
+/// Sin diario (ext2, o ext4 creado sin él), un cierre a medias solo deja
+/// una señal: falta la marca de desmontaje limpio. Aunque `e2fsck` y el
+/// montaje pasen, la copia no sale válida: «estructura» queda omitida y
+/// dice por qué.
+#[test]
+fn raw_image_of_ext_without_journal_not_unmounted_is_never_valid() {
+    if std::env::var_os("PARTSHIELD_E2E").is_none() {
+        eprintln!("omitido: define PARTSHIELD_E2E=1 (necesita root y loop devices)");
+        return;
+    }
+    let cases: [(&str, &[&str]); 2] = [
+        ("mkfs.ext2", &["-q"]),
+        ("mkfs.ext4", &["-q", "-O", "^has_journal"]),
+    ];
+    for (mkfs, args) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = Loop::new(tmp.path(), "origen", 128 << 20);
+        let mut a = args.to_vec();
+        a.push(&origin.dev);
+        sh(mkfs, &a);
+        origin.mount("rw");
+        fs::write(origin.mnt.join("nota.txt"), "hola\n").unwrap();
+        origin.umount();
+        assert_eq!(
+            raw::ext_state(Path::new(&origin.dev)),
+            raw::ExtState::Clean,
+            "{mkfs}"
+        );
+        // Lo que deja el kernel mientras está montado en escritura, y lo
+        // que queda si el equipo se apaga entonces: sin la marca.
+        sh("debugfs", &["-w", "-R", "ssv state 0", &origin.dev]);
+        assert!(
+            matches!(
+                raw::ext_state(Path::new(&origin.dev)),
+                raw::ExtState::NotClean(_)
+            ),
+            "{mkfs}"
+        );
+
+        let dest = tmp.path().join("copias");
+        let (report, _) = backup_raw(
+            &mut Session::new(false),
+            &RawOptions {
+                device: Path::new(&origin.dev),
+                dest_dir: &dest,
+                scratch_dir: Some(tmp.path()),
+                zstd_level: 3,
+                hash: HashAlgo::Blake3,
+                sign_key: None,
+            },
+        )
+        .unwrap();
+        let v = report.verification.as_ref().unwrap();
+        assert_eq!(
+            report.verdict(),
+            Verdict::Reduced,
+            "{mkfs}: {:?} {:#?}",
+            report.error,
+            v.steps
+        );
+        assert_eq!(step(v, "estructura"), StepStatus::Skipped, "{mkfs}");
+        let why = &v
+            .steps
+            .iter()
+            .find(|s| s.name == "estructura")
+            .unwrap()
+            .detail;
+        assert!(
+            why.contains("no encontró errores") && why.contains("no se desmontó"),
+            "{mkfs}: {why}"
+        );
+        assert_eq!(step(v, "montaje"), StepStatus::Passed, "{mkfs}");
+        let how = &v.steps.iter().find(|s| s.name == "montaje").unwrap().detail;
+        assert!(!how.contains("noload"), "{mkfs}: {how}");
+        assert_eq!(step(v, "comparacion"), StepStatus::Passed, "{mkfs}");
+    }
+}
+
 /// Windows hibernado o apagado con el inicio rápido deja `hiberfil.sys` con
 /// la marca «hibr». La copia es fiel, pero nunca sale válida: «estructura»
 /// se omite y explica cómo cerrarlo.

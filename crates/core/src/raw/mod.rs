@@ -535,9 +535,16 @@ fn structure_check(s: &mut Session, dev: &str) -> (StepStatus, String) {
             }
         }
     }
+    // Un ext sin cerrar. Con el diario pendiente, `e2fsck -n` no puede
+    // repetirlo y su resultado no dice nada: se omite. Sin diario sí se
+    // puede comprobar, pero aunque pase no cuenta como comprobado.
+    let mut unclean = None;
     if is_ext(&fstype) {
         if let ExtState::NotClean(why) = ext_state(Path::new(dev)) {
-            return (StepStatus::Skipped, why);
+            if ext_journal_pending(Path::new(dev)) {
+                return (StepStatus::Skipped, why);
+            }
+            unclean = Some(why);
         }
     }
     let Some((prog, args)) = fs_checker(&fstype) else {
@@ -553,7 +560,13 @@ fn structure_check(s: &mut Session, dev: &str) -> (StepStatus, String) {
     let cmd = cmd.arg(dev);
     let line = format!("{prog} {} {dev}", args.join(" "));
     match s.run_unchecked(&cmd) {
-        Ok(o) if o.success => (StepStatus::Passed, format!("{line} sin errores")),
+        Ok(o) if o.success => match unclean {
+            None => (StepStatus::Passed, format!("{line} sin errores")),
+            Some(why) => (
+                StepStatus::Skipped,
+                format!("{line} no encontró errores, pero {why}"),
+            ),
+        },
         Ok(o) => {
             let out = if o.stderr.trim().is_empty() {
                 &o.stdout
@@ -644,17 +657,10 @@ pub enum ExtState {
 }
 
 /// Lee el superbloque de `dev` (solo lectura, sin lanzar ningún programa)
-/// y mira si el diario está pendiente de repetir (`needs_recovery`).
+/// y mira si se cerró: que el diario no esté pendiente de repetir
+/// (`needs_recovery`) y que esté la marca de desmontaje limpio.
 pub fn ext_state(dev: &Path) -> ExtState {
-    let read = || -> Result<[u8; EXT_SB_LEN]> {
-        guard_path(dev)?;
-        let mut f = File::open(dev)?;
-        f.seek(SeekFrom::Start(EXT_SB_OFFSET))?;
-        let mut sb = [0u8; EXT_SB_LEN];
-        f.read_exact(&mut sb)?;
-        Ok(sb)
-    };
-    match read() {
+    match read_ext_superblock(dev) {
         Ok(sb) => ext_state_of(&sb),
         Err(e) => ExtState::Unknown(format!(
             "no se pudo comprobar si el sistema de archivos ext está cerrado ({e:#})"
@@ -662,31 +668,70 @@ pub fn ext_state(dev: &Path) -> ExtState {
     }
 }
 
+fn read_ext_superblock(dev: &Path) -> Result<[u8; EXT_SB_LEN]> {
+    guard_path(dev)?;
+    let mut f = File::open(dev)?;
+    f.seek(SeekFrom::Start(EXT_SB_OFFSET))?;
+    let mut sb = [0u8; EXT_SB_LEN];
+    f.read_exact(&mut sb)?;
+    Ok(sb)
+}
+
+/// El diario de `dev` tiene cambios sin aplicar: montarlo en solo lectura
+/// exige `noload`, y `e2fsck -n` no puede decir nada fiable.
+fn ext_journal_pending(dev: &Path) -> bool {
+    read_ext_superblock(dev).is_ok_and(|sb| ext_flags(&sb).is_some_and(|f| f.journal_pending))
+}
+
+/// Lo que dice el superbloque ext sobre cómo se cerró.
+struct ExtFlags {
+    /// `needs_recovery`: el diario tiene cambios sin aplicar.
+    journal_pending: bool,
+    /// Falta la marca de desmontaje limpio. Sin diario, es la única señal
+    /// de un cierre a medias.
+    not_unmounted: bool,
+}
+
+/// `None` si no es un superbloque ext.
+fn ext_flags(sb: &[u8; EXT_SB_LEN]) -> Option<ExtFlags> {
+    let u16_at = |o: usize| u16::from_le_bytes([sb[o], sb[o + 1]]);
+    let u32_at = |o: usize| u32::from_le_bytes([sb[o], sb[o + 1], sb[o + 2], sb[o + 3]]);
+    (u16_at(0x38) == EXT_MAGIC).then(|| ExtFlags {
+        journal_pending: u32_at(0x60) & EXT_INCOMPAT_RECOVER != 0,
+        not_unmounted: u16_at(0x3A) & EXT_STATE_VALID == 0,
+    })
+}
+
 const EXT_SB_OFFSET: u64 = 1024;
 const EXT_SB_LEN: usize = 1024;
 const EXT_MAGIC: u16 = 0xEF53;
 /// `s_feature_incompat`: el diario tiene cambios sin aplicar.
 const EXT_INCOMPAT_RECOVER: u32 = 0x4;
+/// `s_state`: se desmontó limpiamente.
+const EXT_STATE_VALID: u16 = 0x1;
 
 /// Estado según los 1024 bytes del superbloque ext (el que empieza en el
 /// byte 1024 del dispositivo).
 fn ext_state_of(sb: &[u8; EXT_SB_LEN]) -> ExtState {
-    let u16_at = |o: usize| u16::from_le_bytes([sb[o], sb[o + 1]]);
-    let u32_at = |o: usize| u32::from_le_bytes([sb[o], sb[o + 1], sb[o + 2], sb[o + 3]]);
-    if u16_at(0x38) != EXT_MAGIC {
+    const FIX: &str = "Arráncalo, apágalo del todo y repite la copia";
+    let Some(flags) = ext_flags(sb) else {
         return ExtState::Unknown(
             "no se pudo comprobar si el sistema de archivos ext está cerrado: no tiene un \
              superbloque ext"
                 .into(),
         );
-    }
-    if u32_at(0x60) & EXT_INCOMPAT_RECOVER != 0 {
-        return ExtState::NotClean(
+    };
+    if flags.journal_pending {
+        return ExtState::NotClean(format!(
             "este Linux no se cerró limpiamente (hibernado, colgado o apagado a la fuerza): \
-             el diario del sistema de archivos tiene cambios sin aplicar. Arráncalo, apágalo \
-             del todo y repite la copia"
-                .into(),
-        );
+             el diario del sistema de archivos tiene cambios sin aplicar. {FIX}"
+        ));
+    }
+    if flags.not_unmounted {
+        return ExtState::NotClean(format!(
+            "este sistema de archivos no se desmontó limpiamente (equipo colgado o apagado \
+             a la fuerza) y no tiene diario del que recuperarse. {FIX}"
+        ));
     }
     ExtState::Clean
 }
@@ -713,7 +758,7 @@ fn check_filesystem(s: &mut Session, dev: &str, mnt: &Path) -> (StepResult, Step
             // Un ext con el diario pendiente no se monta en solo lectura
             // sobre un dispositivo de solo lectura: el kernel querría
             // repetir el diario. `noload` lo monta sin tocarlo.
-            let pending = matches!(ext_state(Path::new(dev)), ExtState::NotClean(_));
+            let pending = ext_journal_pending(Path::new(dev));
             let (opts, how) = if pending {
                 (
                     "ro,noload",
@@ -1048,7 +1093,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (notes_tx, notes) = std::sync::mpsc::channel();
         let mut s = Session::new(false);
-        s.bytes = Some(tx);
+        s.bytes = Some(crate::cmd::ProgressSink::channel(tx));
         s.progress = Some(notes_tx);
         let (artifact, raw) = backup(
             &mut s,
@@ -1084,7 +1129,8 @@ mod tests {
             Progress {
                 phase: Phase::CheckFile,
                 done: file,
-                total: Some(file)
+                total: Some(file),
+                step: None
             }
         );
         assert_eq!(
@@ -1092,7 +1138,8 @@ mod tests {
             Progress {
                 phase: Phase::Restore,
                 done: size,
-                total: Some(size)
+                total: Some(size),
+                step: None
             }
         );
         // Lo que se hace sin lanzar ningún programa también se anuncia.
@@ -1156,12 +1203,34 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"m\xc3\xado");
     }
 
-    /// Superbloque ext mínimo: magia y `s_feature_incompat`.
+    /// Superbloque ext mínimo: magia, `s_feature_incompat` y la marca de
+    /// desmontaje limpio.
     fn ext_sb(incompat: u32) -> [u8; EXT_SB_LEN] {
         let mut sb = [0u8; EXT_SB_LEN];
         sb[0x38..0x3A].copy_from_slice(&EXT_MAGIC.to_le_bytes());
+        sb[0x3A..0x3C].copy_from_slice(&EXT_STATE_VALID.to_le_bytes());
         sb[0x60..0x64].copy_from_slice(&incompat.to_le_bytes());
         sb
+    }
+
+    #[test]
+    fn ext_without_the_clean_unmount_mark_is_not_clean() {
+        // Sin diario (ext2, o ext4 sin él) un cierre a medias solo deja
+        // esta señal: falta la marca, y `needs_recovery` no está.
+        let mut sb = ext_sb(0x2);
+        sb[0x3A..0x3C].copy_from_slice(&0u16.to_le_bytes());
+        let state = ext_state_of(&sb);
+        assert!(
+            matches!(&state, ExtState::NotClean(why) if why.contains("no se desmontó")),
+            "{state:?}"
+        );
+        let flags = ext_flags(&sb).unwrap();
+        assert!(flags.not_unmounted && !flags.journal_pending);
+        // Con la marca de error además de la de limpio sigue siendo cosa
+        // de e2fsck, no de este aviso.
+        let mut errors = ext_sb(0x2);
+        errors[0x3A..0x3C].copy_from_slice(&(EXT_STATE_VALID | 0x2).to_le_bytes());
+        assert_eq!(ext_state_of(&errors), ExtState::Clean);
     }
 
     #[test]

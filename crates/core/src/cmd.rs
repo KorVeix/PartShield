@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Instant;
@@ -175,6 +175,35 @@ pub struct Progress {
     pub phase: Phase,
     pub done: u64,
     pub total: Option<u64>,
+    /// En una serie de operaciones de la misma fase cuyo total conjunto no
+    /// se sabe de antemano (comparar cada subvolumen): cuál es esta, desde
+    /// 0, y cuántas son. `done` y `total` son entonces los de esta sola.
+    pub step: Option<(u32, u32)>,
+}
+
+/// Quién recibe el avance por bytes. Se llama desde el hilo que hace el
+/// trabajo, en orden: quien lo use para mandar eventos por un canal los
+/// verá en el mismo orden que los demás eventos de ese hilo.
+#[derive(Clone)]
+pub struct ProgressSink(Arc<dyn Fn(Progress) + Send + Sync>);
+
+impl ProgressSink {
+    pub fn new(f: impl Fn(Progress) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    /// Manda cada avance por `tx`. Un receptor cerrado no detiene nada.
+    pub fn channel(tx: Sender<Progress>) -> Self {
+        Self::new(move |p| {
+            let _ = tx.send(p);
+        })
+    }
+}
+
+impl fmt::Debug for ProgressSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProgressSink")
+    }
 }
 
 /// Varias operaciones seguidas de la misma fase contadas como una sola:
@@ -184,14 +213,17 @@ struct Span {
     phase: Phase,
     total: Option<u64>,
     done: Arc<AtomicU64>,
+    /// Si es una serie: la siguiente operación y cuántas son.
+    steps: Option<(Arc<AtomicU32>, u32)>,
 }
 
 /// Cuenta los bytes de una operación y los manda a quien escuche, como
 /// mucho unas diez veces por segundo. Sin nadie escuchando no hace nada.
 pub struct Ticker {
-    tx: Option<Sender<Progress>>,
+    tx: Option<ProgressSink>,
     phase: Phase,
     total: Option<u64>,
+    step: Option<(u32, u32)>,
     /// Bytes de esta operación.
     own: u64,
     /// Con un tramo abierto, el contador común.
@@ -209,6 +241,7 @@ impl Ticker {
             tx: None,
             phase: Phase::Copy,
             total: None,
+            step: None,
             own: 0,
             shared: None,
             last: None,
@@ -231,10 +264,11 @@ impl Ticker {
             Some(shared) => shared.load(Ordering::Relaxed),
             None => self.own,
         };
-        let _ = tx.send(Progress {
+        (tx.0)(Progress {
             phase: self.phase,
             done,
             total: self.total,
+            step: self.step,
         });
         self.last = Some(Instant::now());
     }
@@ -270,7 +304,7 @@ pub struct Session {
     /// muestra en vivo). Un receptor cerrado no detiene nada.
     pub progress: Option<std::sync::mpsc::Sender<String>>,
     /// Si está, recibe el avance por bytes de las operaciones largas.
-    pub bytes: Option<Sender<Progress>>,
+    pub bytes: Option<ProgressSink>,
     spans: Vec<Span>,
 }
 
@@ -289,12 +323,19 @@ impl Session {
     /// abierto de esa fase suma al total del tramo y `total` no cuenta.
     pub fn ticker(&self, phase: Phase, total: Option<u64>) -> Ticker {
         let span = self.spans.iter().rev().find(|sp| sp.phase == phase);
+        // En una serie cada operación cuenta lo suyo y dice cuál es; en un
+        // tramo normal todas suman al mismo total.
+        let step = span
+            .and_then(|sp| sp.steps.as_ref())
+            .map(|(next, n)| (next.fetch_add(1, Ordering::Relaxed).min(n - 1), *n));
+        let joined = span.filter(|sp| sp.steps.is_none());
         let mut t = Ticker {
             tx: self.bytes.clone(),
             phase,
-            total: span.map_or(total, |sp| sp.total),
+            total: joined.map_or(total, |sp| sp.total),
+            step,
             own: 0,
-            shared: span.map(|sp| sp.done.clone()),
+            shared: joined.map(|sp| sp.done.clone()),
             last: None,
         };
         t.send();
@@ -308,6 +349,19 @@ impl Session {
             phase,
             total,
             done: Arc::new(AtomicU64::new(0)),
+            steps: None,
+        });
+    }
+
+    /// Abre una serie: hasta `close_span`, cada operación de `phase` es una
+    /// de `count`, con su propio total. Para cuando el total conjunto no se
+    /// sabe hasta ir haciendo cada una.
+    pub fn open_steps(&mut self, phase: Phase, count: u32) {
+        self.spans.push(Span {
+            phase,
+            total: None,
+            done: Arc::new(AtomicU64::new(0)),
+            steps: Some((Arc::new(AtomicU32::new(0)), count.max(1))),
         });
     }
 
@@ -608,7 +662,7 @@ mod tests {
     fn ticker_reports_first_and_last_value_and_spans_add_up() {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut s = Session::new(false);
-        s.bytes = Some(tx);
+        s.bytes = Some(ProgressSink::channel(tx));
         {
             let mut t = s.ticker(Phase::Copy, Some(10));
             t.add(4);
@@ -621,7 +675,8 @@ mod tests {
             Progress {
                 phase: Phase::Copy,
                 done: 10,
-                total: Some(10)
+                total: Some(10),
+                step: None
             }
         );
         assert!(got.windows(2).all(|w| w[0].done <= w[1].done));
@@ -646,8 +701,68 @@ mod tests {
         assert!(got.contains(&Progress {
             phase: Phase::Restore,
             done: 3,
-            total: Some(3)
+            total: Some(3),
+            step: None
         }));
+    }
+
+    #[test]
+    fn a_series_numbers_each_operation_and_keeps_its_own_total() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = Session::new(false);
+        s.bytes = Some(ProgressSink::channel(tx));
+        s.open_steps(Phase::Compare, 2);
+        s.ticker(Phase::Compare, Some(5)).add(5);
+        s.ticker(Phase::Compare, Some(9)).add(9);
+        // Una de más no se sale de la serie.
+        s.ticker(Phase::Compare, Some(1)).add(1);
+        s.close_span(Phase::Compare);
+        s.ticker(Phase::Compare, Some(4)).add(4);
+        let last: Vec<Progress> = rx.try_iter().filter(|p| Some(p.done) == p.total).collect();
+        let seen: Vec<_> = last.iter().map(|p| (p.done, p.step)).collect();
+        assert_eq!(
+            seen,
+            [
+                (5, Some((0, 2))),
+                (9, Some((1, 2))),
+                (1, Some((1, 2))),
+                (4, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sink_is_called_in_order_on_the_working_thread() {
+        // Avance y cambios de paso por el mismo canal: llegan en el orden
+        // en que ocurrieron, sin hilos intermedios que los crucen.
+        #[derive(Debug, PartialEq)]
+        enum Ev {
+            Step(u32),
+            Bytes(u64),
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = Session::new(false);
+        let bytes_tx = tx.clone();
+        s.bytes = Some(ProgressSink::new(move |p| {
+            let _ = bytes_tx.send(Ev::Bytes(p.done));
+        }));
+        for step in 0..3 {
+            tx.send(Ev::Step(step)).unwrap();
+            s.ticker(Phase::Restore, Some(7)).add(7);
+        }
+        let got: Vec<Ev> = rx.try_iter().collect();
+        let steps: Vec<usize> = got
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e, Ev::Step(_)))
+            .map(|(i, _)| i)
+            .collect();
+        // Entre un paso y el siguiente están todos los bytes del primero,
+        // acabando en 7.
+        for w in steps.windows(2) {
+            assert_eq!(got[w[1] - 1], Ev::Bytes(7), "{got:?}");
+        }
+        assert_eq!(*got.last().unwrap(), Ev::Bytes(7));
     }
 
     #[test]

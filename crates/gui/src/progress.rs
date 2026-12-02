@@ -155,6 +155,23 @@ impl Meter {
         self.rate = None;
     }
 
+    /// La parte `index` resulta ser otra cosa de lo previsto (un Btrfs que
+    /// se copia sector a sector): cambia su peso y su reparto.
+    pub fn set_part(&mut self, index: usize, part: Part) {
+        let Some(slot) = self.parts.get_mut(index) else {
+            return;
+        };
+        *slot = part;
+        self.total_weight = self.parts.iter().map(|p| p.weight).sum::<u64>().max(1);
+        self.done_weight = match self.current {
+            Some(cur) => self.parts.iter().take(cur).map(|p| p.weight).sum(),
+            None => self.done_weight,
+        };
+        if self.current == Some(index) {
+            self.within = 0.0;
+        }
+    }
+
     /// La parte `index` ha terminado.
     pub fn done(&mut self, index: usize) {
         self.start(index + 1);
@@ -175,6 +192,12 @@ impl Meter {
                 (Some(t), _) => (p.done as f64 / t as f64).min(1.0),
                 (None, Some(e)) => (p.done as f64 / e as f64).min(ESTIMATE_CEILING),
                 (None, None) => 0.0,
+            };
+            // En una serie (comparar cada subvolumen), esta operación es
+            // una de varias: ocupa su trozo de la fase.
+            let frac = match p.step {
+                Some((k, n)) if n > 0 => (k.min(n - 1) as f64 + frac) / n as f64,
+                _ => frac,
             };
             self.within = self.within.max(st.from + (st.to - st.from) * frac);
         }
@@ -289,7 +312,62 @@ mod tests {
     use super::*;
 
     fn p(phase: Phase, done: u64, total: Option<u64>) -> Progress {
-        Progress { phase, done, total }
+        Progress {
+            phase,
+            done,
+            total,
+            step: None,
+        }
+    }
+
+    #[test]
+    fn comparing_several_subvolumes_moves_the_bar_through_all_of_them() {
+        // Siete subvolúmenes: antes el primero llenaba el tramo de comparar
+        // y los otros seis no movían la barra.
+        let mut m = Meter::new(vec![Part::new(1000, COPY_BTRFS)]);
+        let t0 = Instant::now();
+        m.start(0);
+        let step = |k: u32, done: u64| Progress {
+            phase: Phase::Compare,
+            done,
+            total: Some(100),
+            step: Some((k, 7)),
+        };
+        let mut seen = Vec::new();
+        for k in 0..7 {
+            m.on(step(k, 50), t0);
+            seen.push(m.fraction());
+            m.on(step(k, 100), t0);
+            seen.push(m.fraction());
+        }
+        assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
+        // El primero entero es un séptimo del tramo 0.82–0.97, no todo.
+        let first_done = 0.82 + 0.15 / 7.0;
+        assert!((seen[1] - first_done).abs() < 1e-9, "{}", seen[1]);
+        assert!((seen[13] - 0.97).abs() < 1e-9, "{}", seen[13]);
+    }
+
+    #[test]
+    fn a_btrfs_copied_sector_by_sector_gets_the_raw_bar() {
+        let gib = 1u64 << 30;
+        // Un Btrfs de 100 GiB con 20 usados, tras una EFI ya hecha.
+        let mut m = Meter::new(vec![
+            Part::new(gib, COPY_RAW),
+            Part::new(20 * gib, COPY_BTRFS).with_estimate(20 * gib),
+        ]);
+        let t0 = Instant::now();
+        m.start(0);
+        m.done(0);
+        // No admite `btrfs send`: se copia entero, y pesa los 100 GiB.
+        m.set_part(1, Part::new(100 * gib, COPY_RAW));
+        m.on(p(Phase::Copy, 50 * gib, Some(100 * gib)), t0);
+        let half = (1.0 + 100.0 * 0.225) / 101.0;
+        assert!((m.fraction() - half).abs() < 1e-6, "{}", m.fraction());
+        // La relectura del archivo, que el reparto de Btrfs no tenía, cuenta.
+        m.on(p(Phase::Copy, 100 * gib, Some(100 * gib)), t0);
+        let before = m.fraction();
+        m.on(p(Phase::CheckFile, 10, Some(10)), t0);
+        assert!(m.fraction() > before);
     }
 
     #[test]
