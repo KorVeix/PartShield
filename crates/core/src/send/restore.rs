@@ -46,7 +46,7 @@ pub fn restore(s: &mut Session, opts: &RestoreOptions) -> Result<Restored> {
     }
 
     for stream in opts.streams {
-        check_digest(stream).context("no se ha restaurado nada")?;
+        check_digest(s, stream).context("no se ha restaurado nada")?;
     }
 
     let before = entries(opts.target)?;

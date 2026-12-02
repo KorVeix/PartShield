@@ -20,8 +20,8 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::cmd::{Cmd, Session};
-use crate::send::decompress_into;
+use crate::cmd::{Cmd, Phase, Session};
+use crate::send::decompress_into_ticked;
 use crate::types::{
     Comparison, Digest, HashAlgo, Step, StepStatus, StreamRef, Verdict, Verification,
 };
@@ -34,7 +34,7 @@ mod xattr;
 #[cfg(test)]
 mod e2e;
 
-use compare::{absorb, compare_content, compare_metadata, MetadataComparison};
+use compare::{absorb, compare_content_ticked, compare_metadata, MetadataComparison};
 pub use sample::ContentSample;
 
 pub struct VerifyOptions<'a> {
@@ -293,7 +293,17 @@ fn check(
     let digest = seed_digest.expect("at least one stream was received");
     let seed = sample::seed_from(&digest);
     let chosen = sample::select(&files, seed, sample);
-    let content = compare_content(reference, &subvol, &chosen);
+    let bytes: u64 = chosen.iter().map(|f| f.size).sum();
+    s.note(format!(
+        "comparando el contenido de {} archivos ({bytes} bytes) con el original",
+        chosen.len()
+    ));
+    let content = compare_content_ticked(
+        reference,
+        &subvol,
+        &chosen,
+        &mut s.ticker(Phase::Compare, Some(bytes)),
+    );
     let how = match sample {
         ContentSample::All => "todos los archivos".to_string(),
         ContentSample::Sample => format!(
@@ -366,10 +376,19 @@ pub(crate) fn receive_into(
         .map_or(HashAlgo::default(), |d| d.algo);
     let before = entries(dir)?;
     let mut hash = None;
+    // Avanza por los bytes comprimidos leídos del archivo de la copia.
+    let len = std::fs::metadata(&stream.path).map(|m| m.len()).ok();
+    let mut tick = s.ticker(Phase::Restore, len);
     s.pipe_in(Cmd::new("btrfs").arg("receive").arg(dir), |stdin| {
-        hash = Some(decompress_into(&stream.path, algo, stdin)?);
+        hash = Some(decompress_into_ticked(
+            &stream.path,
+            algo,
+            stdin,
+            &mut tick,
+        )?);
         Ok(())
     })?;
+    drop(tick);
     let hash = hash.expect("set when receive succeeds");
     let mut new: Vec<_> = entries(dir)?
         .into_iter()

@@ -318,8 +318,23 @@ pub fn verify_subvolumes(
     scratch_dir: &Path,
     scratch_size: u64,
 ) -> Result<types::Verification> {
-    use types::{Step, StepStatus};
     let mut each = Vec::new();
+    // La restauración de comprobación de todos los subvolúmenes cuenta como
+    // un solo tramo.
+    s.open_span(cmd::Phase::Restore, send::multi::stream_bytes(items));
+    let result = verify_each(s, items, scratch_dir, scratch_size, &mut each);
+    s.close_span(cmd::Phase::Restore);
+    result?;
+    Ok(merge_verifications(items, each))
+}
+
+fn verify_each<'a>(
+    s: &mut Session,
+    items: &'a [SubvolArtifact],
+    scratch_dir: &Path,
+    scratch_size: u64,
+    each: &mut Vec<(&'a str, types::Verification)>,
+) -> Result<()> {
     for it in items {
         let reference = it
             .artifact
@@ -337,6 +352,14 @@ pub fn verify_subvolumes(
         )?;
         each.push((it.label.as_str(), v));
     }
+    Ok(())
+}
+
+fn merge_verifications(
+    items: &[SubvolArtifact],
+    each: Vec<(&str, types::Verification)>,
+) -> types::Verification {
+    use types::{Step, StepStatus};
     let steps: Vec<Step> = verify::STEPS
         .iter()
         .map(|&name| {
@@ -381,11 +404,11 @@ pub fn verify_subvolumes(
                 .extend(c.nested_subvolumes.iter().map(|n| format!("{label}/{n}")));
         }
     }
-    Ok(types::Verification {
+    types::Verification {
         verdict: verify::verdict_of(&steps),
         steps,
         comparison: Some(comparison),
-    })
+    }
 }
 
 /// Avisa de los subvolúmenes anidados que la copia no incluye.

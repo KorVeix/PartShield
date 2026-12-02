@@ -1,7 +1,6 @@
 //! Pantallas de «Restaurar»: elegir la copia, elegir el disco, confirmar
 //! con su número de serie y ver el progreso.
 
-use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -10,6 +9,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 use partshield_core::detect::devices::{human_size, Disk};
 
+use crate::progress::{self, Meter, Part};
 use crate::restore::{self, FoundSet, RestoreEvent, SetVerdict};
 use crate::{error_status, group, header, model, plain_row};
 
@@ -358,6 +358,10 @@ fn progress_page(
     let step = gtk::Label::new(Some("Comprobando los archivos de la copia…"));
     step.add_css_class("step-title");
     step.set_wrap(true);
+    // Bytes de la fase en curso y velocidad.
+    let bytes = gtk::Label::new(None);
+    bytes.add_css_class("numeric");
+    bytes.set_wrap(true);
     let elapsed = gtk::Label::new(Some("0:00:00"));
     elapsed.add_css_class("numeric");
     elapsed.add_css_class("dim-label");
@@ -384,6 +388,7 @@ fn progress_page(
     let col = gtk::Box::new(gtk::Orientation::Vertical, 8);
     col.append(&step);
     col.append(&bar);
+    col.append(&bytes);
     col.append(&elapsed);
     col.append(&details);
     let status = adw::StatusPage::builder()
@@ -397,7 +402,10 @@ fn progress_page(
 
     let total = restore::restore_steps(&found);
     let (tx, rx) = mpsc::channel::<RestoreEvent>();
-    let current = Rc::new(Cell::new(None::<usize>));
+    // Parte 0: comprobar los archivos de la copia. Después, los pasos. Hasta
+    // que llega el plan no se sabe cuánto pesa cada cosa.
+    let mut meter = Meter::new(vec![Part::new(1, progress::CHECK_FILES)]);
+    meter.start(0);
     let start = Instant::now();
     {
         let (tb, nav, page2) = (toolbar.clone(), nav.clone(), page.clone());
@@ -407,26 +415,35 @@ fn progress_page(
             let mut finished = None;
             while let Ok(ev) = rx.try_recv() {
                 match ev {
+                    RestoreEvent::Plan { check_bytes, steps } => {
+                        meter = Meter::new(restore_parts(check_bytes, &steps));
+                        meter.start(0);
+                    }
                     RestoreEvent::Step(i, title) => {
-                        current.set(Some(i));
+                        meter.start(i + 1);
                         step.set_text(&format!("Paso {} de {total} · {title}", i + 1));
                     }
                     RestoreEvent::Command(c) => {
-                        buf.insert(&mut buf.end_iter(), &format!("$ {c}\n"));
+                        buf.insert(&mut buf.end_iter(), &progress::log_line(&c));
                         let adj = scroll.vadjustment();
                         adj.set_value(adj.upper());
                     }
+                    RestoreEvent::Bytes(p) => meter.on(p, Instant::now()),
                     RestoreEvent::Finished(r) => finished = Some(r),
                 }
             }
-            // Por pasos, no por bytes: una partición grande tarda en avanzar.
-            let frac = match (&finished, current.get()) {
-                (Some(Ok(_)), _) => 1.0,
-                (_, Some(i)) => i as f64 / total as f64,
-                _ => 0.0,
-            };
+            if matches!(finished, Some(Ok(_))) {
+                meter.finish();
+            }
+            // Por bytes: la comprobación previa y cada partición pesan lo
+            // que hay que leer y escribir.
+            let frac = meter.fraction();
             bar.set_fraction(frac);
-            bar.set_text(Some(&format!("{}%", (frac * 100.0).round())));
+            bar.set_text(Some(&progress::bar_text(
+                frac,
+                meter.remaining(start.elapsed()),
+            )));
+            bytes.set_text(&meter.detail().unwrap_or_default());
             let secs = start.elapsed().as_secs();
             elapsed.set_text(&format!(
                 "{}:{:02}:{:02}",
@@ -448,6 +465,21 @@ fn progress_page(
     let (found, target) = ((*found).clone(), disk.path.clone());
     gio::spawn_blocking(move || restore::run_restore(&found, &target, tx));
     page
+}
+
+/// Las partes de la barra de una restauración: primero comprobar los
+/// archivos de la copia (pesa lo que ocupan) y después cada paso (pesa lo
+/// que escribe; la tabla de particiones, nada).
+fn restore_parts(check_bytes: u64, steps: &[u64]) -> Vec<Part> {
+    let mut parts = vec![Part::new(check_bytes, progress::CHECK_FILES)];
+    parts.extend(steps.iter().map(|&bytes| {
+        if bytes == 0 {
+            Part::new(1, progress::NO_BYTES)
+        } else {
+            Part::new(bytes, progress::RESTORE_PART)
+        }
+    }));
+    parts
 }
 
 fn result_view(

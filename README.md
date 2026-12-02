@@ -35,9 +35,7 @@
 > **Alpha.** Don't use PartShield as your only backup yet. Before backing up
 > an NTFS partition, shut Windows down completely (`shutdown /s /t 0`):
 > hibernation and Fast Startup leave NTFS unclosed, and PartShield will not
-> mark such a backup as verified. The progress bar advances per partition,
-> not per byte: during a large copy it sits still for a long time while
-> PartShield is working.
+> mark such a backup as verified.
 
 **What it does today**
 
@@ -58,7 +56,10 @@
 
 **What it doesn't do yet**
 
-- **Real progress.** No percentage by bytes or time left yet.
+- **Progress in every step.** The bar counts bytes while copying, restoring
+  and comparing, but not during `fsck`, `btrfs check` and `btrfs scrub`:
+  there it waits. The size of a `btrfs send` isn't known beforehand, so that
+  stretch is estimated from the space in use.
 - **Used-block images.** Sector-by-sector backups copy free space too, so a
   half-empty NTFS partition takes as long as a full one.
 - **LUKS unlocking.** An encrypted partition is copied as is, still

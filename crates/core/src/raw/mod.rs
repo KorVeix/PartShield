@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use crate::cmd::{guard_path, Cmd, Session};
+use crate::cmd::{guard_path, Cmd, Phase, Session, Ticker};
 use crate::detect::blockdev::mounts_below;
 use crate::types::{
     Artifact, Digest, HashAlgo, Hasher, RawImage, Step, StepStatus, StreamRef, Verification,
@@ -83,6 +83,12 @@ pub fn backup(s: &mut Session, opts: &RawBackupOptions) -> Result<(Artifact, Raw
         .open(&stream)
         .with_context(|| format!("creando {} (no se sobrescribe)", stream.display()))?;
 
+    s.note(format!(
+        "leyendo {} ({size} bytes) y escribiendo {}",
+        opts.device.display(),
+        stream.display()
+    ));
+    let mut tick = s.ticker(Phase::Copy, Some(size));
     let result = (|| -> Result<(Digest, Digest, u64)> {
         let tee = Tee::new(BufWriter::new(file), opts.hash);
         let mut enc = zstd::Encoder::new(tee, opts.zstd_level)?;
@@ -102,6 +108,7 @@ pub fn backup(s: &mut Session, opts: &RawBackupOptions) -> Result<(Artifact, Raw
             content.update(&buf[..want]);
             enc.write_all(&buf[..want])?;
             done += want as u64;
+            tick.add(want as u64);
         }
         let mut tee = enc.finish()?;
         tee.flush()?;
@@ -148,7 +155,13 @@ pub fn restore_to(
     guard_path(target)?;
     guard_path(&stream.path)?;
     if let Some(want) = &stream.digest {
-        let got = Digest::of_file(want.algo, &stream.path)?;
+        s.note(format!("comprobando el hash de {}", stream.path.display()));
+        let len = std::fs::metadata(&stream.path).map(|m| m.len()).ok();
+        let got = Digest::of_file_ticked(
+            want.algo,
+            &stream.path,
+            &mut s.ticker(Phase::CheckFile, len),
+        )?;
         if got != *want {
             bail!(
                 "{} está dañado: {got}, se esperaba {want}; no se ha escrito nada",
@@ -183,7 +196,15 @@ pub fn restore_to(
             .open(target)
             .with_context(|| format!("creando {} (no se sobrescribe)", target.display()))?
     };
-    let res = write_restored(&mut out, stream, raw, is_block);
+    s.note(format!(
+        "escribiendo {} bytes de {} en {}",
+        raw.size_bytes,
+        stream.path.display(),
+        target.display()
+    ));
+    let mut tick = s.ticker(Phase::Restore, Some(raw.size_bytes));
+    let res = write_restored(&mut out, stream, raw, is_block, &mut tick);
+    drop(tick);
     if res.is_err() && !is_block {
         // El archivo lo hemos creado nosotros: a medias no sirve y bloquearía
         // un reintento (no se sobrescribe nunca).
@@ -198,6 +219,7 @@ fn write_restored(
     stream: &StreamRef,
     raw: &RawImage,
     is_block: bool,
+    tick: &mut Ticker,
 ) -> Result<Digest> {
     let file =
         File::open(&stream.path).with_context(|| format!("abriendo {}", stream.path.display()))?;
@@ -219,6 +241,7 @@ fn write_restored(
             out.write_all(&buf[..n])?;
         }
         done += n as u64;
+        tick.add(n as u64);
     }
     if done != raw.size_bytes {
         bail!(
@@ -929,6 +952,72 @@ mod tests {
             assert!(
                 used < raw.size_bytes - BLOCK as u64,
                 "los ceros deben quedar como huecos"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_and_restore_count_every_byte() {
+        use crate::cmd::Progress;
+        let dir = tempfile::tempdir().unwrap();
+        let dev = fake_device(dir.path());
+        let size = std::fs::metadata(&dev).unwrap().len();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (notes_tx, notes) = std::sync::mpsc::channel();
+        let mut s = Session::new(false);
+        s.bytes = Some(tx);
+        s.progress = Some(notes_tx);
+        let (artifact, raw) = backup(
+            &mut s,
+            &RawBackupOptions {
+                device: &dev,
+                dest_dir: &dir.path().join("copias"),
+                name: "disco",
+                zstd_level: 3,
+                hash: HashAlgo::Blake3,
+            },
+        )
+        .unwrap();
+        let copy: Vec<Progress> = rx.try_iter().collect();
+        assert!(copy
+            .iter()
+            .all(|p| p.phase == Phase::Copy && p.total == Some(size)));
+        assert_eq!(copy.first().unwrap().done, 0);
+        assert_eq!(copy.last().unwrap().done, size);
+        assert!(copy.windows(2).all(|w| w[0].done <= w[1].done));
+
+        restore_to(
+            &mut s,
+            &artifact.stream_ref(),
+            &raw,
+            &dir.path().join("restaurado.img"),
+        )
+        .unwrap();
+        let back: Vec<Progress> = rx.try_iter().collect();
+        let last = |phase| *back.iter().rfind(|p| p.phase == phase).unwrap();
+        let file = artifact.compressed_bytes;
+        assert_eq!(
+            last(Phase::CheckFile),
+            Progress {
+                phase: Phase::CheckFile,
+                done: file,
+                total: Some(file)
+            }
+        );
+        assert_eq!(
+            last(Phase::Restore),
+            Progress {
+                phase: Phase::Restore,
+                done: size,
+                total: Some(size)
+            }
+        );
+        // Lo que se hace sin lanzar ningún programa también se anuncia.
+        let notes: Vec<String> = notes.try_iter().collect();
+        for word in ["# leyendo", "# comprobando el hash", "# escribiendo"] {
+            assert!(
+                notes.iter().any(|n| n.starts_with(word)),
+                "{word}: {notes:?}"
             );
         }
     }

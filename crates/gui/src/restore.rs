@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use anyhow::{anyhow, bail, Context, Result};
-use partshield_core::cmd::{Cmd, Session};
+use partshield_core::cmd::{Cmd, Phase, Progress, Session};
 use partshield_core::detect::devices::{human_size, Disk};
 use partshield_core::raw;
 use partshield_core::report::load_report_value;
@@ -742,9 +742,15 @@ pub fn confirmation_word(disk: &Disk) -> String {
 // --------------------------------------------------------------- restaurar
 
 pub enum RestoreEvent {
+    /// Lo que se va a hacer, antes de empezar: cuántos bytes hay que
+    /// comprobar primero y el peso en bytes de cada paso.
+    Plan { check_bytes: u64, steps: Vec<u64> },
     /// Empieza un paso: «Tabla de particiones», «Windows (NTFS) · 295 GiB»…
     Step(usize, String),
+    /// Comando que se va a ejecutar, o una nota del motor (`# …`).
     Command(String),
+    /// Bytes que lleva la comprobación previa o el paso en curso.
+    Bytes(Progress),
     /// Todo terminó. `Err` con el motivo si algo falló; lo ya escrito queda.
     Finished(Result<Vec<String>, String>),
 }
@@ -769,14 +775,25 @@ pub fn run_restore(found: &FoundSet, target: &Path, events: Sender<RestoreEvent>
             }
         })
     };
+    let (btx, brx) = std::sync::mpsc::channel::<Progress>();
+    let bfwd = {
+        let events = events.clone();
+        std::thread::spawn(move || {
+            for p in brx {
+                let _ = events.send(RestoreEvent::Bytes(p));
+            }
+        })
+    };
     let mut s = Session::new(false);
     s.progress = Some(tx);
+    s.bytes = Some(btx);
     let r = match found.source {
         Source::Image => restore_image(&mut s, found, target, &events),
         _ => restore_set(&mut s, found, target, &events),
     };
     drop(s);
     let _ = fwd.join();
+    let _ = bfwd.join();
     let _ = events.send(RestoreEvent::Finished(r.map_err(|e| format!("{e:#}"))));
 }
 
@@ -805,7 +822,11 @@ fn restore_image(
     let report = found.dir.join(part.report.as_deref().unwrap_or_default());
     let (stream, image) = raw::load_from_report(&report)?
         .ok_or_else(|| anyhow!("{} no es una imagen de disco", report.display()))?;
-    check_stream(&stream).context("no se ha escrito nada en el disco")?;
+    let _ = events.send(RestoreEvent::Plan {
+        check_bytes: file_len(&stream),
+        steps: vec![image.size_bytes],
+    });
+    check_stream(s, &stream).context("no se ha escrito nada en el disco")?;
     let size = target_size(s, target)?;
     if size < image.size_bytes {
         bail!(
@@ -869,6 +890,25 @@ fn restore_set(
             .with_context(|| format!("«{}»: no se ha escrito nada en el disco", p.title))?;
         plans.push(plan);
     }
+    // La tabla no cuenta bytes; cada partición pesa lo que se escribe.
+    let check_bytes: u64 = plans.iter().flat_map(PartPlan::streams).map(file_len).sum();
+    let mut steps = vec![0];
+    steps.extend(
+        set.parts
+            .iter()
+            .zip(&plans)
+            .map(|(p, plan)| plan.bytes(p.size)),
+    );
+    let _ = events.send(RestoreEvent::Plan { check_bytes, steps });
+    // Todos los archivos de la copia, como un solo tramo de la barra.
+    s.open_span(Phase::CheckFile, Some(check_bytes));
+    let checked = set.parts.iter().zip(&plans).try_for_each(|(p, plan)| {
+        plan.streams()
+            .try_for_each(|path_ref| check_stream(s, path_ref))
+            .with_context(|| format!("«{}»: no se ha escrito nada en el disco", p.title))
+    });
+    s.close_span(Phase::CheckFile);
+    checked?;
     let size = target_size(s, target)?;
     let sector: u64 = s
         .run(Cmd::new("blockdev").arg("--getss").arg(target))?
@@ -1032,10 +1072,33 @@ impl PartDevices {
     }
 }
 
-/// Lee el informe de una parte y comprueba el hash de cada archivo.
+impl PartPlan {
+    /// Los archivos de la copia que hay que leer para restaurar esta parte.
+    fn streams(&self) -> Box<dyn Iterator<Item = &StreamRef> + '_> {
+        match self {
+            PartPlan::Raw(b) => Box::new(std::iter::once(&b.0)),
+            PartPlan::Btrfs { items, .. } => Box::new(items.iter().flat_map(|i| i.chain.iter())),
+        }
+    }
+
+    /// Lo que se escribe en el disco: la imagen entera, o lo usado del
+    /// Btrfs (como mucho, la partición).
+    fn bytes(&self, partition: u64) -> u64 {
+        match self {
+            PartPlan::Raw(b) => b.1.size_bytes,
+            PartPlan::Btrfs { used, .. } => (*used).min(partition),
+        }
+    }
+}
+
+fn file_len(stream: &StreamRef) -> u64 {
+    std::fs::metadata(&stream.path).map_or(0, |m| m.len())
+}
+
+/// Lee el informe de una parte y sitúa sus archivos. Los hashes se
+/// comprueban después, todos seguidos (`check_stream`).
 fn load_part(report: &Path, part: &SetPart) -> Result<PartPlan> {
     if let Some((stream, image)) = raw::load_from_report(report)? {
-        check_stream(&stream)?;
         return Ok(PartPlan::Raw(Box::new((stream, image))));
     }
     let v = load_report_value(report)?;
@@ -1051,7 +1114,6 @@ fn load_part(report: &Path, part: &SetPart) -> Result<PartPlan> {
                 link.path = dir.join(f);
             }
         }
-        check_stream(link)?;
     }
     let uuid = v["superblock"]["fsid"]
         .as_str()
@@ -1072,12 +1134,14 @@ fn load_part(report: &Path, part: &SetPart) -> Result<PartPlan> {
     })
 }
 
-fn check_stream(stream: &StreamRef) -> Result<()> {
+fn check_stream(s: &Session, stream: &StreamRef) -> Result<()> {
     if !stream.path.exists() {
         bail!("falta {}", stream.path.display());
     }
     if let Some(want) = &stream.digest {
-        let got = Digest::of_file(want.algo, &stream.path)?;
+        s.note(format!("comprobando el hash de {}", stream.path.display()));
+        let mut tick = s.ticker(Phase::CheckFile, Some(file_len(stream)));
+        let got = Digest::of_file_ticked(want.algo, &stream.path, &mut tick)?;
         if got != *want {
             bail!(
                 "{} está dañado: {got}, se esperaba {want}",

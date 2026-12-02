@@ -13,6 +13,7 @@ use anyhow::{bail, Context, Result};
 
 use super::restore::{restore, RestoreOptions, Restored};
 use super::{check_digest, delete_subvolume, preflight, send_prepared, SendOptions};
+use crate::cmd::Phase;
 use crate::cmd::Session;
 use crate::types::HashAlgo;
 
@@ -110,6 +111,9 @@ pub fn send_many(s: &mut Session, opts: &MultiSendOptions) -> Result<Vec<SubvolA
     std::fs::create_dir_all(opts.dest_dir)
         .with_context(|| format!("creando {}", opts.dest_dir.display()))?;
 
+    // Todos los `btrfs send` cuentan como un solo tramo: el avance no
+    // vuelve a cero con cada subvolumen. El total no se sabe de antemano.
+    s.open_span(Phase::Copy, None);
     let mut done: Vec<SubvolArtifact> = Vec::new();
     for (sv, prev, send_opts, paths) in planned {
         match send_prepared(s, &send_opts, paths) {
@@ -125,11 +129,13 @@ pub fn send_many(s: &mut Session, opts: &MultiSendOptions) -> Result<Vec<SubvolA
                 });
             }
             Err(e) => {
+                s.close_span(Phase::Copy);
                 let e = e.context(format!("subvolumen {} ({})", sv.label, sv.source.display()));
                 return Err(rollback(s, done, e));
             }
         }
     }
+    s.close_span(Phase::Copy);
     Ok(done)
 }
 
@@ -163,11 +169,40 @@ pub fn restore_many(
         if !slugs.insert(slug.clone()) {
             bail!("dos subvolúmenes se restaurarían como {slug}");
         }
-        for r in &it.chain {
-            check_digest(r)
-                .with_context(|| format!("subvolumen {}: no se ha restaurado nada", it.label))?;
-        }
     }
+    // Todos los archivos cuentan como un solo tramo: el avance no vuelve a
+    // cero con cada subvolumen.
+    let total = stream_bytes(items);
+    s.open_span(Phase::CheckFile, total);
+    let checked = items.iter().try_for_each(|it| {
+        it.chain.iter().try_for_each(|r| {
+            check_digest(s, r)
+                .with_context(|| format!("subvolumen {}: no se ha restaurado nada", it.label))
+        })
+    });
+    s.close_span(Phase::CheckFile);
+    checked?;
+    s.open_span(Phase::Restore, total);
+    let out = receive_all(s, items, target);
+    s.close_span(Phase::Restore);
+    out
+}
+
+/// Lo que ocupan en disco todos los streams de `items`; `None` si alguno
+/// no se puede medir.
+pub fn stream_bytes(items: &[SubvolArtifact]) -> Option<u64> {
+    items
+        .iter()
+        .flat_map(|it| &it.chain)
+        .map(|r| std::fs::metadata(&r.path).map(|m| m.len()).ok())
+        .sum()
+}
+
+fn receive_all(
+    s: &mut Session,
+    items: &[SubvolArtifact],
+    target: &Path,
+) -> Result<Vec<(String, Restored)>> {
     let mut out = Vec::new();
     for it in items {
         let slug = label_slug(&it.label)?;

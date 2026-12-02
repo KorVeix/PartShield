@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use anyhow::{anyhow, bail, Context, Result};
-use partshield_core::cmd::{Cmd, CommandRecord, Session};
+use partshield_core::cmd::{Cmd, CommandRecord, Progress, Session};
 use partshield_core::detect::devices::{self, Disk, Volume};
 use partshield_core::detect::modes::{assess_with_kernel, KernelFeatures};
 use partshield_core::detect::superblock::SuperblockCopies;
@@ -323,6 +323,8 @@ pub struct JobOptions {
     pub dest: Destination,
     pub zstd_level: i32,
     pub hash: HashAlgo,
+    /// Quién recibe el avance por bytes, si alguien lo quiere.
+    pub bytes: Option<Sender<Progress>>,
 }
 
 /// Etiqueta estable de un subvolumen: su ruta, con `/` cambiado por `_`.
@@ -343,6 +345,7 @@ pub fn run_job(
 ) -> Result<(Report, PathBuf)> {
     let mut s = Session::new(false);
     s.progress = Some(progress);
+    s.bytes = opts.bytes.clone();
     // Los montajes de preparación se quedan en la sesión: `backup` y
     // `backup_raw` los guardan en el informe junto con el resto.
     let dest_dir = prepare_destination(&opts.dest, &mut s)?;
@@ -635,8 +638,10 @@ pub type PartResult = Result<(Report, PathBuf), String>;
 pub enum PlanEvent {
     /// Empieza la parte `index` (desde 0).
     Part(usize),
-    /// Comando que se va a ejecutar.
+    /// Comando que se va a ejecutar, o una nota del motor (`# …`).
     Command(String),
+    /// Bytes que lleva la parte en curso.
+    Bytes(Progress),
     /// Ha terminado la parte `index`.
     Done(usize, Box<PartResult>),
     /// Tabla de particiones guardada (o por qué no).
@@ -703,9 +708,19 @@ pub fn run_plan(
                 }
             })
         };
+        let (btx, brx) = std::sync::mpsc::channel::<Progress>();
+        let bfwd = {
+            let events = events.clone();
+            std::thread::spawn(move || {
+                for p in brx {
+                    let _ = events.send(PlanEvent::Bytes(p));
+                }
+            })
+        };
         let mut default_subvolume = None;
-        let r = run_item(item, dest, tx, &mut default_subvolume).map_err(|e| format!("{e:#}"));
+        let r = run_item(item, dest, tx, btx, &mut default_subvolume).map_err(|e| format!("{e:#}"));
         let _ = fwd.join();
+        let _ = bfwd.join();
         parts.push(Some(set_part(item, &r, default_subvolume)));
         let _ = events.send(PlanEvent::Done(i, Box::new(r)));
     }
@@ -785,12 +800,14 @@ fn run_item(
     item: &PlanItem,
     dest: &Destination,
     tx: Sender<String>,
+    bytes: Sender<Progress>,
     default_subvolume: &mut Option<String>,
 ) -> Result<(Report, PathBuf)> {
     let opts = JobOptions {
         dest: dest.clone(),
         zstd_level: 3,
         hash: HashAlgo::Blake3,
+        bytes: Some(bytes),
     };
     let raw = Job::Raw {
         device: item.device.clone(),
@@ -1053,6 +1070,7 @@ mod tests {
                 dest,
                 zstd_level: 3,
                 hash: HashAlgo::Blake3,
+                bytes: None,
             },
             tx,
         );
@@ -1132,14 +1150,58 @@ mod tests {
     }
 
     fn restore_to(found: &crate::restore::FoundSet, disk: &str) -> Result<Vec<String>, String> {
+        use crate::restore::RestoreEvent;
+        use partshield_core::cmd::Phase;
         let (tx, rx) = std::sync::mpsc::channel();
         crate::restore::run_restore(found, Path::new(disk), tx);
-        rx.try_iter()
+        let events: Vec<RestoreEvent> = rx.try_iter().collect();
+        let result = events
+            .iter()
             .find_map(|e| match e {
-                crate::restore::RestoreEvent::Finished(r) => Some(r),
+                RestoreEvent::Finished(r) => Some(r.clone()),
                 _ => None,
             })
-            .expect("sin evento final")
+            .expect("sin evento final");
+        if result.is_ok() {
+            // El avance por bytes: el plan llega antes que ningún byte, la
+            // comprobación previa cuenta todos los archivos de la copia y
+            // lo escrito llega a su total.
+            let plan = events
+                .iter()
+                .position(|e| matches!(e, RestoreEvent::Plan { .. }));
+            let first_bytes = events
+                .iter()
+                .position(|e| matches!(e, RestoreEvent::Bytes(_)));
+            assert!(
+                plan.is_some() && plan < first_bytes,
+                "{plan:?} {first_bytes:?}"
+            );
+            let Some(RestoreEvent::Plan { check_bytes, steps }) = events.get(plan.unwrap()) else {
+                unreachable!()
+            };
+            assert_eq!(steps.len(), crate::restore::restore_steps(found));
+            assert!(*check_bytes > 0);
+            let bytes: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e {
+                    RestoreEvent::Bytes(p) => Some(*p),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                bytes.iter().any(|p| p.phase == Phase::CheckFile
+                    && p.done == *check_bytes
+                    && p.total == Some(*check_bytes)),
+                "la comprobación previa no llegó a {check_bytes}"
+            );
+            assert!(
+                bytes
+                    .iter()
+                    .any(|p| p.phase == Phase::Restore && p.done > 0 && Some(p.done) == p.total),
+                "ninguna escritura llegó a su total"
+            );
+        }
+        result
     }
 
     /// Modo sencillo con loops, de punta a punta: copiar un disco con tabla
@@ -1231,8 +1293,12 @@ mod tests {
         run_plan(&items, &disks, &dest, tx);
         let mut valid = 0;
         let mut set_path = None;
+        let mut part = 0;
+        let mut bytes = Vec::new();
         for ev in rx.try_iter() {
             match ev {
+                PlanEvent::Part(i) => part = i,
+                PlanEvent::Bytes(p) => bytes.push((part, p)),
                 PlanEvent::Done(_, r) => {
                     if r.as_ref().as_ref().is_ok_and(|(rep, _)| {
                         rep.error.is_none() && rep.verdict() == Verdict::Valid
@@ -1242,6 +1308,57 @@ mod tests {
                 }
                 PlanEvent::Set(r) => set_path = r.ok(),
                 _ => {}
+            }
+        }
+        // Avance por bytes. La ext4 (parte 0, sector a sector) cuenta su
+        // tamaño exacto al copiar y al restaurar aparte; el Btrfs (parte 1)
+        // no sabe cuánto ocupará el send, pero sí lo que recibe y compara.
+        {
+            use partshield_core::cmd::Phase;
+            let reached = |part: usize, phase: Phase, total: Option<u64>| {
+                bytes.iter().any(|(i, p)| {
+                    *i == part
+                        && p.phase == phase
+                        && p.done > 0
+                        && p.total == total
+                        && total.map_or(true, |t| p.done == t)
+                })
+            };
+            let ext4 = items[0].size;
+            assert!(reached(0, Phase::Copy, Some(ext4)), "copia de la ext4");
+            assert!(
+                reached(0, Phase::Restore, Some(ext4)),
+                "restauración de la ext4"
+            );
+            assert!(
+                bytes.iter().any(|(i, p)| *i == 0
+                    && p.phase == Phase::CheckFile
+                    && p.done > 0
+                    && Some(p.done) == p.total),
+                "hash del archivo de la ext4"
+            );
+            assert!(reached(1, Phase::Copy, None), "send del Btrfs");
+            for phase in [Phase::Restore, Phase::Compare] {
+                assert!(
+                    bytes.iter().any(|(i, p)| *i == 1
+                        && p.phase == phase
+                        && p.done > 0
+                        && Some(p.done) == p.total),
+                    "Btrfs: {phase:?}"
+                );
+            }
+            for part in [0, 1] {
+                for phase in [Phase::Copy, Phase::Restore] {
+                    let seen: Vec<u64> = bytes
+                        .iter()
+                        .filter(|(i, p)| *i == part && p.phase == phase)
+                        .map(|(_, p)| p.done)
+                        .collect();
+                    assert!(
+                        seen.windows(2).all(|w| w[0] <= w[1]),
+                        "parte {part} {phase:?}: el avance retrocede"
+                    );
+                }
             }
         }
         let dmnt = format!(

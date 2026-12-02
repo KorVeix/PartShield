@@ -13,6 +13,7 @@ use partshield_core::detect::devices::{human_size, Disk, Volume};
 use partshield_core::types::{Report, Verdict};
 
 use crate::model::{self, Destination, PartResult, PlanEvent, PlanItem};
+use crate::progress::{self, Meter, Part};
 use crate::{disks_page, error_status, group, header, plain_row, result_view};
 
 pub const CSS: &str = "
@@ -662,6 +663,10 @@ fn progress_page(
     part.set_wrap(true);
     let phase = gtk::Label::new(Some("Preparando…"));
     phase.add_css_class("dim-label");
+    // Bytes de la fase en curso y velocidad: «Copiando: 12 GiB de 116 GiB».
+    let bytes = gtk::Label::new(None);
+    bytes.add_css_class("numeric");
+    bytes.set_wrap(true);
     let elapsed = gtk::Label::new(Some("0:00"));
     elapsed.add_css_class("numeric");
     elapsed.add_css_class("dim-label");
@@ -689,6 +694,7 @@ fn progress_page(
     col.append(&part);
     col.append(&bar);
     col.append(&phase);
+    col.append(&bytes);
     col.append(&elapsed);
     col.append(&details);
     let status = adw::StatusPage::builder()
@@ -701,6 +707,21 @@ fn progress_page(
     toolbar.set_content(Some(&status));
 
     let n = items.len();
+    // Cada parte pesa lo que hay que leer de ella: la partición entera, o
+    // lo usado en un Btrfs (que además sirve de total supuesto del send).
+    let mut meter = Meter::new(
+        items
+            .iter()
+            .map(|it| {
+                let bytes = it.max_bytes(it.size);
+                if it.btrfs {
+                    Part::new(bytes, progress::COPY_BTRFS).with_estimate(bytes)
+                } else {
+                    Part::new(bytes, progress::COPY_RAW)
+                }
+            })
+            .collect(),
+    );
     let (tx, rx) = mpsc::channel::<PlanEvent>();
     let results: Rc<RefCell<Vec<Option<PartResult>>>> =
         Rc::new(RefCell::new((0..n).map(|_| None).collect()));
@@ -716,10 +737,11 @@ fn progress_page(
             current.clone(),
             verifying.clone(),
         );
-        let (bar, part, phase, elapsed, log, scroll) = (
+        let (bar, part, phase, bytes, elapsed, log, scroll) = (
             bar.clone(),
             part.clone(),
             phase.clone(),
+            bytes.clone(),
             elapsed.clone(),
             log.clone(),
             scroll.clone(),
@@ -733,16 +755,21 @@ fn progress_page(
                     PlanEvent::Part(i) => {
                         current.set(i);
                         verifying.set(false);
+                        meter.start(i);
                     }
                     PlanEvent::Command(c) => {
                         if is_verify_command(&c) {
                             verifying.set(true);
                         }
-                        buf.insert(&mut buf.end_iter(), &format!("$ {c}\n"));
+                        buf.insert(&mut buf.end_iter(), &progress::log_line(&c));
                         let adj = scroll.vadjustment();
                         adj.set_value(adj.upper());
                     }
-                    PlanEvent::Done(i, r) => results.borrow_mut()[i] = Some(*r),
+                    PlanEvent::Bytes(p) => meter.on(p, Instant::now()),
+                    PlanEvent::Done(i, r) => {
+                        results.borrow_mut()[i] = Some(*r);
+                        meter.done(i);
+                    }
                     PlanEvent::Table(r) => tables.borrow_mut().push(r),
                     // Un conjunto que no se pudo escribir se enseña con las tablas.
                     PlanEvent::Set(Ok(_)) => {}
@@ -753,26 +780,28 @@ fn progress_page(
                 }
             }
             let i = current.get();
-            let done = results.borrow().iter().filter(|r| r.is_some()).count();
-            // Por partes: la copia es la primera mitad de cada una y la
-            // comprobación la segunda. No es un porcentaje de bytes.
-            let frac = if finished {
-                1.0
-            } else {
-                (done as f64 + if verifying.get() { 0.5 } else { 0.0 }) / n.max(1) as f64
-            };
+            if finished {
+                meter.finish();
+            }
+            // Por bytes: cada parte pesa lo que ocupa y avanza con lo que
+            // el motor va leyendo y escribiendo.
+            let frac = meter.fraction();
             bar.set_fraction(frac);
-            bar.set_text(Some(&format!("{}%", (frac * 100.0).round())));
+            bar.set_text(Some(&progress::bar_text(
+                frac,
+                meter.remaining(start.elapsed()),
+            )));
             part.set_text(&format!(
                 "Parte {} de {n} · {}",
                 (i + 1).min(n),
                 titles.get(i).map(String::as_str).unwrap_or("")
             ));
-            phase.set_text(if verifying.get() {
+            phase.set_text(if verifying.get() || meter.checking() {
                 "Comprobando la copia: se restaura aparte y se compara con el original…"
             } else {
                 "Copiando…"
             });
+            bytes.set_text(&meter.detail().unwrap_or_default());
             let secs = start.elapsed().as_secs();
             elapsed.set_text(&format!(
                 "{}:{:02}:{:02}",

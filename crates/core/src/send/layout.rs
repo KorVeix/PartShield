@@ -420,7 +420,7 @@ pub fn restore_layout(s: &mut Session, opts: &LayoutRestoreOptions) -> Result<La
         .into_iter()
         .flatten()
     {
-        check_digest(r).context("no se ha escrito nada en el disco de destino")?;
+        check_digest(s, r).context("no se ha escrito nada en el disco de destino")?;
     }
     let esp_raw = match &opts.layout.esp {
         None => None,
