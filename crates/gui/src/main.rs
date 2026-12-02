@@ -47,7 +47,17 @@ fn main() -> glib::ExitCode {
 
 fn build_window(app: &adw::Application) {
     let nav = adw::NavigationView::new();
-    nav.add(&basic::home_page(app, &nav));
+    let (home, advanced) = basic::home_page(app, &nav);
+    nav.add(&home);
+    // Los atajos de pruebas y capturas abren otra pantalla: sin bienvenida.
+    let shortcut = [
+        "PARTSHIELD_GUI_BASIC",
+        "PARTSHIELD_GUI_RESTORE",
+        "PARTSHIELD_GUI_OPEN",
+        "PARTSHIELD_GUI_NO_WELCOME",
+    ]
+    .iter()
+    .any(|v| std::env::var_os(v).is_some());
     // Para pruebas y capturas: abre directamente la copia sencilla.
     if std::env::var_os("PARTSHIELD_GUI_BASIC").is_some() {
         nav.push(&basic::copy_page(app, &nav));
@@ -80,6 +90,10 @@ fn build_window(app: &adw::Application) {
         win.set_default_size(w, h);
     }
     win.present();
+    // Al arrancar: qué hace PartShield, cómo se usa y modo normal o avanzado.
+    if !shortcut {
+        basic::welcome_dialog(&advanced).present(Some(&win));
+    }
     // Marca para las pruebas de arranque de la ISO (va al journal y a la consola).
     println!("PARTSHIELD_GUI_READY");
 }
