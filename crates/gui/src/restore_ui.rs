@@ -15,7 +15,7 @@ use crate::{error_status, group, header, model, plain_row};
 
 fn verdict_look(v: SetVerdict) -> (&'static str, &'static str, &'static str) {
     match v {
-        SetVerdict::Valid => ("emblem-ok-symbolic", "verdict-ok", "Comprobada"),
+        SetVerdict::Valid => ("object-select-symbolic", "verdict-ok", "Comprobada"),
         SetVerdict::Reduced => (
             "dialog-warning-symbolic",
             "verdict-warn",
@@ -490,7 +490,7 @@ fn result_view(
     let page = adw::PreferencesPage::new();
     let (icon, title, desc, css) = match &result {
         Ok(_) => (
-            "emblem-ok-symbolic",
+            "object-select-symbolic",
             "Restaurada",
             format!(
                 "{} ha quedado como estaba al hacer la copia. Apaga, quita el USB de \
@@ -520,7 +520,7 @@ fn result_view(
         let g = group("Lo que se ha hecho", None);
         for line in done {
             let row = plain_row(line, "");
-            let img = gtk::Image::from_icon_name("emblem-ok-symbolic");
+            let img = gtk::Image::from_icon_name("object-select-symbolic");
             img.add_css_class("verdict-ok");
             row.add_prefix(&img);
             g.add(&row);

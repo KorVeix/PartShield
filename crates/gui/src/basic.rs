@@ -217,7 +217,7 @@ pub fn welcome_dialog(advanced: &gtk::Switch) -> adw::Dialog {
     let choose = gtk::Label::new(Some(w.choose));
     choose.add_css_class("heading");
     choose.set_margin_top(6);
-    let normal = action_card("emblem-ok-symbolic", w.normal.0, w.normal.1);
+    let normal = action_card("object-select-symbolic", w.normal.0, w.normal.1);
     normal.add_css_class("primary");
     let expert = action_card("preferences-system-symbolic", w.advanced.0, w.advanced.1);
     // Más bajas que las del inicio: la bienvenida tiene que caber entera
@@ -1201,7 +1201,7 @@ fn summary_view(
     let worst = results.iter().map(level).max().unwrap_or(2);
     let (icon, title, desc, css) = match worst {
         0 => (
-            "emblem-ok-symbolic",
+            "object-select-symbolic",
             "Copia comprobada",
             "Se ha restaurado aparte y coincide con el original: se puede restaurar.",
             "success",
@@ -1237,7 +1237,7 @@ fn summary_view(
     );
     for (t, r) in titles.iter().zip(&results) {
         let (word, class, icon) = match level(r) {
-            0 => ("Comprobada", "verdict-ok", "emblem-ok-symbolic"),
+            0 => ("Comprobada", "verdict-ok", "object-select-symbolic"),
             1 => (
                 "Sin comprobar del todo",
                 "verdict-warn",
