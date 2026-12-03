@@ -1069,6 +1069,9 @@ fn progress_page(
             })
             .collect(),
     );
+    // Tamaño entero de cada parte, por si un Btrfs acaba copiándose sector
+    // a sector.
+    let sizes: Vec<u64> = items.iter().map(|it| it.size).collect();
     let (tx, rx) = mpsc::channel::<PlanEvent>();
     let results: Rc<RefCell<Vec<Option<PartResult>>>> =
         Rc::new(RefCell::new((0..n).map(|_| None).collect()));
@@ -1113,6 +1116,11 @@ fn progress_page(
                         adj.set_value(adj.upper());
                     }
                     PlanEvent::Bytes(p) => meter.on(p, Instant::now()),
+                    PlanEvent::SectorBySector(i) => {
+                        if let Some(&size) = sizes.get(i) {
+                            meter.set_part(i, Part::new(size, progress::COPY_RAW));
+                        }
+                    }
                     PlanEvent::Done(i, r) => {
                         results.borrow_mut()[i] = Some(*r);
                         meter.done(i);

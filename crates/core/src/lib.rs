@@ -322,7 +322,11 @@ pub fn verify_subvolumes(
     // La restauración de comprobación de todos los subvolúmenes cuenta como
     // un solo tramo.
     s.open_span(cmd::Phase::Restore, send::multi::stream_bytes(items));
+    // La comparación de cada subvolumen es una de la serie: cuánto hay que
+    // leer de cada uno no se sabe hasta recorrerlo.
+    s.open_steps(cmd::Phase::Compare, items.len() as u32);
     let result = verify_each(s, items, scratch_dir, scratch_size, &mut each);
+    s.close_span(cmd::Phase::Compare);
     s.close_span(cmd::Phase::Restore);
     result?;
     Ok(merge_verifications(items, each))

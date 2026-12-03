@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use anyhow::{anyhow, bail, Context, Result};
-use partshield_core::cmd::{Cmd, Phase, Progress, Session};
+use partshield_core::cmd::{Cmd, Phase, Progress, ProgressSink, Session};
 use partshield_core::detect::devices::{human_size, Disk};
 use partshield_core::raw;
 use partshield_core::report::load_report_value;
@@ -775,25 +775,23 @@ pub fn run_restore(found: &FoundSet, target: &Path, events: Sender<RestoreEvent>
             }
         })
     };
-    let (btx, brx) = std::sync::mpsc::channel::<Progress>();
-    let bfwd = {
+    // El avance va por el mismo canal que los pasos y desde este mismo
+    // hilo: llega en orden, sin cruzarse con el cambio de paso.
+    let bytes = {
         let events = events.clone();
-        std::thread::spawn(move || {
-            for p in brx {
-                let _ = events.send(RestoreEvent::Bytes(p));
-            }
+        ProgressSink::new(move |p| {
+            let _ = events.send(RestoreEvent::Bytes(p));
         })
     };
     let mut s = Session::new(false);
     s.progress = Some(tx);
-    s.bytes = Some(btx);
+    s.bytes = Some(bytes);
     let r = match found.source {
         Source::Image => restore_image(&mut s, found, target, &events),
         _ => restore_set(&mut s, found, target, &events),
     };
     drop(s);
     let _ = fwd.join();
-    let _ = bfwd.join();
     let _ = events.send(RestoreEvent::Finished(r.map_err(|e| format!("{e:#}"))));
 }
 
@@ -823,7 +821,7 @@ fn restore_image(
     let (stream, image) = raw::load_from_report(&report)?
         .ok_or_else(|| anyhow!("{} no es una imagen de disco", report.display()))?;
     let _ = events.send(RestoreEvent::Plan {
-        check_bytes: file_len(&stream),
+        check_bytes: checked_len(&stream),
         steps: vec![image.size_bytes],
     });
     check_stream(s, &stream).context("no se ha escrito nada en el disco")?;
@@ -891,7 +889,11 @@ fn restore_set(
         plans.push(plan);
     }
     // La tabla no cuenta bytes; cada partición pesa lo que se escribe.
-    let check_bytes: u64 = plans.iter().flat_map(PartPlan::streams).map(file_len).sum();
+    let check_bytes: u64 = plans
+        .iter()
+        .flat_map(PartPlan::streams)
+        .map(checked_len)
+        .sum();
     let mut steps = vec![0];
     steps.extend(
         set.parts
@@ -1093,6 +1095,17 @@ impl PartPlan {
 
 fn file_len(stream: &StreamRef) -> u64 {
     std::fs::metadata(&stream.path).map_or(0, |m| m.len())
+}
+
+/// Lo que se lee de un archivo al comprobarlo antes de restaurar: entero si
+/// la copia guardó su hash, nada si no (entonces `check_stream` solo mira
+/// que exista).
+fn checked_len(stream: &StreamRef) -> u64 {
+    if stream.digest.is_some() {
+        file_len(stream)
+    } else {
+        0
+    }
 }
 
 /// Lee el informe de una parte y sitúa sus archivos. Los hashes se

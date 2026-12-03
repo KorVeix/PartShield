@@ -123,13 +123,15 @@ pub fn compare_content_ticked(
     tick: &mut crate::cmd::Ticker,
 ) -> Comparison {
     let mut cmp = Comparison::default();
+    // Cada archivo se lee dos veces, en la referencia y en la copia: cada
+    // lectura cuenta la mitad, según se va leyendo.
+    let mut half = HalfTick { tick, carry: 0 };
     for f in files {
-        tick.add(f.size);
         cmp.entries += 1;
         cmp.files += 1;
         cmp.bytes += f.size;
         let p = f.path.display();
-        let want = match hash_file(&expected.join(&f.path)) {
+        let want = match hash_file(&expected.join(&f.path), &mut half) {
             Ok(h) => h,
             Err(e) => {
                 diff(
@@ -139,7 +141,7 @@ pub fn compare_content_ticked(
                 continue;
             }
         };
-        match hash_file(&actual.join(&f.path)) {
+        match hash_file(&actual.join(&f.path), &mut half) {
             Ok(got) if got == want => {}
             Ok(_) => diff(&mut cmp, format!("contenido distinto en {p}")),
             Err(e) => diff(&mut cmp, format!("no se pudo leer {p} en la copia: {e:#}")),
@@ -282,10 +284,38 @@ fn scan_with_nested(root: &Path) -> Result<(BTreeMap<PathBuf, Entry>, Vec<PathBu
     Ok((out, nested))
 }
 
-fn hash_file(path: &Path) -> Result<[u8; 32]> {
+/// Cuenta en un contador la mitad de los bytes que pasan, guardando el
+/// que sobra para la siguiente lectura.
+struct HalfTick<'a> {
+    tick: &'a mut crate::cmd::Ticker,
+    carry: u64,
+}
+
+impl HalfTick<'_> {
+    fn add(&mut self, bytes: u64) {
+        self.carry += bytes;
+        self.tick.add(self.carry / 2);
+        self.carry %= 2;
+    }
+}
+
+struct HalfTickReader<'a, 'b, R> {
+    inner: R,
+    half: &'a mut HalfTick<'b>,
+}
+
+impl<R: std::io::Read> std::io::Read for HalfTickReader<'_, '_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.half.add(n as u64);
+        Ok(n)
+    }
+}
+
+fn hash_file(path: &Path, half: &mut HalfTick) -> Result<[u8; 32]> {
     let mut h = blake3::Hasher::new();
     let f = File::open(path).with_context(|| format!("abriendo {}", path.display()))?;
-    h.update_reader(f)
+    h.update_reader(HalfTickReader { inner: f, half })
         .with_context(|| format!("leyendo {}", path.display()))?;
     Ok(*h.finalize().as_bytes())
 }
@@ -453,5 +483,47 @@ mod tests {
         absorb(&mut a, &b);
         assert_eq!(a.differences.len(), MAX_DIFFS);
         assert_eq!(a.total_differences, MAX_DIFFS - 1 + 7);
+    }
+    #[test]
+    fn content_progress_counts_bytes_as_they_are_read() {
+        use crate::cmd::{Phase, Progress, ProgressSink, Session};
+        let (x, y) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for root in [x.path(), y.path()] {
+            fs::write(root.join("grande.bin"), vec![7u8; 300_001]).unwrap();
+            fs::write(root.join("chico.txt"), "hola").unwrap();
+        }
+        // En la copia falta un archivo: su lectura falla y no cuenta.
+        fs::write(x.path().join("solo-aqui.bin"), vec![1u8; 1000]).unwrap();
+        let files = vec![
+            FileRef {
+                path: "grande.bin".into(),
+                size: 300_001,
+            },
+            FileRef {
+                path: "chico.txt".into(),
+                size: 4,
+            },
+            FileRef {
+                path: "solo-aqui.bin".into(),
+                size: 1000,
+            },
+        ];
+        let total: u64 = files.iter().map(|f| f.size).sum();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = Session::new(false);
+        s.bytes = Some(ProgressSink::channel(tx));
+        let cmp = compare_content_ticked(
+            x.path(),
+            y.path(),
+            &files,
+            &mut s.ticker(Phase::Compare, Some(total)),
+        );
+        assert_eq!(cmp.total_differences, 1);
+        let got: Vec<Progress> = rx.try_iter().collect();
+        assert_eq!(got.first().unwrap().done, 0);
+        // Los dos archivos comparados cuentan enteros; del que falta en la
+        // copia solo la mitad leída en la referencia.
+        assert_eq!(got.last().unwrap().done, 300_001 + 4 + 500);
+        assert!(got.windows(2).all(|w| w[0].done <= w[1].done));
     }
 }
