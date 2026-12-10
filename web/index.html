@@ -314,24 +314,24 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
     <h2>Live USB de PartShield</h2>
     <p class="lead">Debian 13 "trixie" con el kernel firmado de Debian: arranca con Secure Boot activado, en UEFI y en BIOS. Arranca directamente en la interfaz de PartShield; incluye también la consola y herramientas de recuperación.</p>
     <div class="download">
-      <h3>partshield-0.1.0-20261027-amd64.iso</h3>
+      <h3>partshield-0.1.0-20261203-amd64.iso</h3>
       <div class="meta">
-        <span>913 MB · amd64</span>
+        <span>932 MB · amd64</span>
         <span>con interfaz gráfica</span>
         <span>btrfs-progs 7.3</span>
-        <span>partclone 0.3.50</span>
+        <span>partclone 0.3.53</span>
         <span>kernel 6.12 (Debian)</span>
       </div>
       <div class="buttons">
-        <a class="btn primary" href="/descargas/partshield-0.1.0-20261027-amd64.iso">Descargar ISO</a>
-        <a class="btn" href="/descargas/partshield-0.1.0-20261027-amd64.iso.sha256">SHA-256</a>
+        <a class="btn primary" href="/descargas/partshield-0.1.0-20261203-amd64.iso">Descargar ISO</a>
+        <a class="btn" href="/descargas/partshield-0.1.0-20261203-amd64.iso.sha256">SHA-256</a>
         <a class="btn" href="/descargas/">Todas las versiones</a>
       </div>
-      <p class="hash">SHA-256: 2a25aaf1051d283a7e9a9dcceae51a69fb62614d5dd9410cf2dcf5a2e33846c5</p>
-      <pre><code>sha256sum -c partshield-0.1.0-20261027-amd64.iso.sha256
-sudo dd if=partshield-0.1.0-20261027-amd64.iso of=/dev/sdX bs=4M status=progress conv=fsync</code></pre>
-      <div class="warnbox"><strong>Versión de prueba.</strong> Úsala para probar, no como única copia de datos importantes. <code>dd</code> borra el pendrive de destino: comprueba antes con <code>lsblk</code> que <code>sdX</code> es el pendrive. Todavía no hay interfaz gráfica: se usa desde la consola.</div>
-      <p style="margin-top:18px;color:var(--muted);font-size:.95rem">También incluye: ddrescue, testdisk y photorec, smartctl, nvme-cli, sgdisk, cryptsetup, LVM y firmware para wifi y gráficos.</p>
+      <p class="hash">SHA-256: 6b2b3d1c641200bbc25601121745c7684fb0898508729541f96db571aa591b37</p>
+      <pre><code>sha256sum -c partshield-0.1.0-20261203-amd64.iso.sha256
+sudo dd if=partshield-0.1.0-20261203-amd64.iso of=/dev/sdX bs=4M status=progress conv=fsync</code></pre>
+      <div class="warnbox"><strong>Versión de prueba.</strong> Úsala para probar, no como única copia de datos importantes. <code>dd</code> borra el pendrive de destino: comprueba antes con <code>lsblk</code> que <code>sdX</code> es el pendrive.</div>
+      <p style="margin-top:18px;color:var(--muted);font-size:.95rem">También incluye, en el menú «Herramientas» de la interfaz: GParted, TestDisk, PhotoRec y ddrescue. Y en la consola: smartctl, nvme-cli, sgdisk, cryptsetup, LVM y firmware para wifi y gráficos.</p>
     </div>
   </div>
 </section>
