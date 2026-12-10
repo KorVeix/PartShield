@@ -430,6 +430,9 @@ pub enum StepStatus {
     Passed,
     Failed,
     Skipped,
+    /// El paso no tiene sentido para este origen (una partición sin sistema
+    /// de archivos por diseño). No resta: cuenta como superado.
+    NotApplicable,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -409,6 +409,7 @@ fn verification(out: &mut String, r: &Report) {
             StepStatus::Passed => "<span class=\"ok-text\">✓ Superado</span>",
             StepStatus::Failed => "<span class=\"bad-text\">✗ Fallido</span>",
             StepStatus::Skipped => "<span class=\"warn-text\">– Omitido</span>",
+            StepStatus::NotApplicable => "<span class=\"ok-text\">– No aplica</span>",
         };
         let _ = writeln!(
             out,

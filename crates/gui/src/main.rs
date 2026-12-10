@@ -1008,6 +1008,7 @@ fn result_view(nav: &adw::NavigationView, report: &Report, path: &std::path::Pat
                 StepStatus::Passed => (true, "superado"),
                 StepStatus::Failed => (false, "FALLÓ"),
                 StepStatus::Skipped => (false, "omitido"),
+                StepStatus::NotApplicable => (true, "no aplica"),
             };
             let detail = if st.detail.is_empty() {
                 word.to_string()

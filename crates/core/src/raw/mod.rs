@@ -334,7 +334,12 @@ pub fn verify(
             }
             Ok(dev) => {
                 let mnt = scratch.mountpoint.path().to_path_buf();
-                let (structure, mount) = if is_partitioned(s, &dev) {
+                let (structure, mount) = if let Some(why) = no_filesystem_by_design(s, raw, &dev) {
+                    (
+                        (StepStatus::NotApplicable, why.clone()),
+                        (StepStatus::NotApplicable, why),
+                    )
+                } else if is_partitioned(s, &dev) {
                     check_partitions(s, &scratch.image, &mnt)
                 } else {
                     check_filesystem(s, &dev, &mnt)
@@ -379,11 +384,96 @@ pub fn verify(
     }
 
     scratch.cleanup(s);
+    excuse_structure_of_identical_copy(&mut steps);
     let verdict = verdict_of(&steps);
     Ok(Verification {
         verdict,
         steps,
         comparison: None,
+    })
+}
+
+/// Si la copia es idéntica bit a bit al origen y la muestra releída del
+/// origen también coincide, un fallo de «estructura» no es de la copia: el
+/// original ya estaba así (un FAT con el bit sucio, por ejemplo). Queda en
+/// omitido, con lo que dijo el comprobador, y la copia en «reducida».
+fn excuse_structure_of_identical_copy(steps: &mut [Step]) {
+    let passed = |steps: &[Step], name: &str| {
+        steps
+            .iter()
+            .any(|s| s.name == name && s.status == StepStatus::Passed)
+    };
+    if !passed(steps, COMPARACION) || !passed(steps, MUESTRA) {
+        return;
+    }
+    for st in steps.iter_mut() {
+        if st.name == ESTRUCTURA && st.status == StepStatus::Failed {
+            st.status = StepStatus::Skipped;
+            st.detail = format!(
+                "el original ya estaba así: la copia es idéntica bit a bit al origen, así que \
+                 lo que encontró el comprobador no lo ha puesto la copia. {}",
+                st.detail
+            );
+        }
+    }
+}
+
+/// Tipos de partición GPT que no llevan sistema de archivos por diseño.
+const NO_FS_BY_DESIGN: [(&str, &str); 2] = [
+    (
+        "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+        "reservada de Microsoft (MSR)",
+    ),
+    (
+        "21686148-6449-6e6f-744e-656564454649",
+        "de arranque BIOS (GRUB)",
+    ),
+];
+
+/// Qué partición sin sistema de archivos por diseño es `parttype`, si lo es.
+fn no_fs_kind(parttype: &str) -> Option<&'static str> {
+    let t = parttype.trim().to_ascii_lowercase();
+    NO_FS_BY_DESIGN
+        .iter()
+        .find(|(guid, _)| *guid == t)
+        .map(|(_, kind)| *kind)
+}
+
+/// Si el origen es una partición sin sistema de archivos por diseño y la
+/// imagen restaurada tampoco tiene ninguno, por qué «estructura» y «montaje»
+/// no aplican. Si el origen ya no está para preguntarle el tipo, `None`:
+/// los pasos se omiten como siempre.
+fn no_filesystem_by_design(s: &mut Session, raw: &RawImage, restored: &str) -> Option<String> {
+    if guard_path(&raw.device).is_err() || !raw.device.exists() {
+        return None;
+    }
+    let out = s
+        .run_unchecked(
+            &Cmd::new("lsblk")
+                .arg("-ndo")
+                .arg("PARTTYPE")
+                .arg(&raw.device),
+        )
+        .ok()?;
+    let kind = no_fs_kind(&out.stdout)?;
+    let probe = s
+        .run_unchecked(
+            &Cmd::new("blkid")
+                .arg("-p")
+                .arg("-o")
+                .arg("export")
+                .arg(restored),
+        )
+        .ok()?;
+    let has_content = crate::detect::blockdev::parse_blkid_export(&probe.stdout)
+        .1
+        .is_some()
+        || probe.stdout.lines().any(|l| l.starts_with("PTTYPE="));
+    (!has_content).then(|| {
+        format!(
+            "no aplica: partición {kind}, sin sistema de archivos por diseño; la comparación \
+             bit a bit cubre el contenido"
+        )
     })
 }
 
@@ -885,7 +975,7 @@ fn merge_partition_results(results: &[(usize, StepStatus, String)]) -> StepResul
         .iter()
         .map(|(n, st, d)| {
             let mark = match st {
-                StepStatus::Passed => "",
+                StepStatus::Passed | StepStatus::NotApplicable => "",
                 StepStatus::Skipped => "OMITIDO: ",
                 StepStatus::Failed => "FALLÓ: ",
             };
@@ -1017,6 +1107,61 @@ pub fn load_from_report(path: &Path) -> Result<Option<(StreamRef, RawImage)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Verdict;
+
+    fn five(structure: StepStatus, comparison: StepStatus, sample: StepStatus) -> Vec<Step> {
+        [
+            (RESTAURAR, StepStatus::Passed),
+            (ESTRUCTURA, structure),
+            (MONTAJE, StepStatus::Passed),
+            (COMPARACION, comparison),
+            (MUESTRA, sample),
+        ]
+        .into_iter()
+        .map(|(name, status)| Step {
+            name,
+            status,
+            detail: "fsck dijo algo".into(),
+        })
+        .collect()
+    }
+
+    #[test]
+    fn failed_structure_of_identical_copy_is_reduced_not_invalid() {
+        use StepStatus::*;
+        let mut steps = five(Failed, Passed, Passed);
+        excuse_structure_of_identical_copy(&mut steps);
+        assert_eq!(steps[1].status, Skipped);
+        assert!(steps[1].detail.starts_with("el original ya estaba así"));
+        assert!(steps[1].detail.ends_with("fsck dijo algo"));
+        assert_eq!(verdict_of(&steps), Verdict::Reduced);
+    }
+
+    #[test]
+    fn failed_structure_stays_failed_without_both_comparisons() {
+        use StepStatus::*;
+        for (cmp, sample) in [(Failed, Passed), (Passed, Failed), (Passed, Skipped)] {
+            let mut steps = five(Failed, cmp, sample);
+            excuse_structure_of_identical_copy(&mut steps);
+            assert_eq!(steps[1].status, Failed, "{cmp:?} {sample:?}");
+            assert_eq!(verdict_of(&steps), Verdict::Invalid);
+        }
+    }
+
+    #[test]
+    fn only_msr_and_bios_boot_have_no_filesystem_by_design() {
+        assert!(no_fs_kind("E3C9E316-0B5C-4DB8-817D-F92DF00215AE\n").is_some());
+        assert!(no_fs_kind("21686148-6449-6e6f-744e-656564454649").is_some());
+        // EFI, datos de Windows, Linux, y nada.
+        for other in [
+            "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+            "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+            "0fc63daf-8483-4772-8e79-3d69d8477de4",
+            "",
+        ] {
+            assert!(no_fs_kind(other).is_none(), "{other}");
+        }
+    }
 
     /// Un "dispositivo" de prueba: archivo con datos, ceros y una cola
     /// que no es múltiplo del bloque.
