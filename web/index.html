@@ -206,7 +206,7 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
   <div class="wrap">
     <span class="pill">Versión de prueba 0.1.0 · en desarrollo</span>
     <h1>Una copia no está hecha <span class="grad">hasta que se ha restaurado.</span></h1>
-    <p class="lead">PartShield copia tus sistemas Btrfs y, antes de decirte que todo ha ido bien, restaura la copia en un disco temporal, la monta y la compara con el original. Si algo no cuadra, lo dice.</p>
+    <p class="lead">PartShield copia un disco entero o las particiones que elijas (Btrfs, NTFS, FAT, ext3 y ext4) y, antes de decirte que todo ha ido bien, restaura la copia aparte, la monta y la compara con el original. Si algo no cuadra, lo dice.</p>
     <div class="buttons">
       <a class="btn primary" href="#descarga">Descargar la ISO</a>
       <a class="btn" href="#problema">Por qué existe</a>
@@ -256,13 +256,13 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
   <div class="wrap">
     <p class="kicker">Cómo funciona</p>
     <h2>Cinco comprobaciones antes de decir "válida"</h2>
-    <p class="lead">Cada copia se restaura en un archivo temporal disperso sobre un dispositivo loop, nunca sobre tus discos. Si falta cualquiera de los cinco pasos, la copia no es válida.</p>
+    <p class="lead">Cada copia se restaura en un archivo temporal disperso sobre un dispositivo loop, nunca sobre tus discos. Btrfs se copia con <code>btrfs send</code>; lo demás, sector a sector. Si falta cualquiera de los cinco pasos, la copia no es válida.</p>
     <ol class="steps">
       <li><strong>Restaurar</strong><span>La cadena completa (copia base e incrementales), comprobando el hash de cada archivo.</span></li>
-      <li><strong>Estructura</strong><span><code>btrfs check --readonly</code> sobre la copia restaurada.</span></li>
-      <li><strong>Montaje</strong><span>Se monta en solo lectura y se comprueba el subvolumen recibido.</span></li>
-      <li><strong>Comparación</strong><span>Tipos, tamaños, permisos, propietarios, enlaces y atributos, más <code>btrfs scrub</code>.</span></li>
-      <li><strong>Muestra</strong><span>Hash del contenido de una muestra reproducible de archivos, o de todos.</span></li>
+      <li><strong>Estructura</strong><span>El comprobador de cada sistema de archivos, en solo lectura, sobre la copia restaurada: <code>btrfs check</code>, <code>e2fsck</code>, <code>fsck.vfat</code>, <code>ntfsfix</code>…</span></li>
+      <li><strong>Montaje</strong><span>Se monta en solo lectura; en Btrfs se comprueba además el subvolumen recibido.</span></li>
+      <li><strong>Comparación</strong><span>En Btrfs: tipos, tamaños, permisos, propietarios, enlaces y atributos, más <code>btrfs scrub</code>. En el resto: idéntica bit a bit al original.</span></li>
+      <li><strong>Muestra</strong><span>Hash del contenido de una muestra reproducible de archivos, o trozos releídos del disco original.</span></li>
     </ol>
     <div class="verdicts" aria-label="Veredictos posibles">
       <span class="verdict v">✓ Válida: los cinco pasos superados</span>
@@ -285,6 +285,21 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
         <h3>Muestra lo que hace</h3>
         <p>Cada herramienta externa (btrfs, mount, losetup…) se muestra antes de ejecutarse, para que puedas repetirla a mano.</p>
       </div>
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg></div>
+        <h3>Disco entero desde la interfaz</h3>
+        <p>Marcas el disco o las particiones, eliges dónde guardarlo y empiezas. Una barra con el porcentaje por bytes, la velocidad y el tiempo que queda.</p>
+      </div>
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg></div>
+        <h3>Restaurar con un botón</h3>
+        <p>Eliges la copia y el disco, y confirmas con el final de su número de serie. Antes de borrar nada se comprueba cada archivo de la copia.</p>
+      </div>
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2 20h20z"/><path d="M12 10v4M12 17.5v.5"/></svg></div>
+        <h3>Avisa antes de copiar</h3>
+        <p>Windows hibernado o con inicio rápido, BitLocker, o un Linux en ext3 o ext4 que no se cerró: lo dice antes de empezar, y esa copia nunca sale como comprobada.</p>
+      </div>
     </div>
   </div>
 </section>
@@ -299,7 +314,7 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
         <thead><tr><th>Modo</th><th>Qué copia</th><th>Cuándo</th><th>Estado</th></tr></thead>
         <tbody>
           <tr><td>send</td><td>Subvolúmenes con <code>btrfs send</code>, comprimidos con zstd. Incrementales y varios subvolúmenes (<code>@</code>, <code>@home</code>) en una copia.</td><td>Por defecto. Restaurar en otro disco o tamaño.</td><td><span class="status ok">Disponible</span></td></tr>
-          <tr><td>raw</td><td>El dispositivo entero, sector a sector, al estilo de <code>dd</code>. Verificación bit a bit.</td><td>Sistemas que no son Btrfs o con características no probadas.</td><td><span class="status ok">Disponible</span></td></tr>
+          <tr><td>raw</td><td>El dispositivo entero, sector a sector, al estilo de <code>dd</code>. Verificación bit a bit.</td><td>NTFS, FAT, ext3, ext4 y lo que no es Btrfs, cada uno con su comprobador; y Btrfs con características no probadas.</td><td><span class="status ok">Disponible</span></td></tr>
           <tr><td>disposición</td><td>Tabla de particiones, partición EFI y UUID del sistema de archivos.</td><td>Para que un sistema restaurado vuelva a arrancar.</td><td><span class="status ok">Disponible</span></td></tr>
           <tr><td>partclone</td><td>Solo los bloques usados de la partición.</td><td>Clon idéntico. Se bloquea con partclone anterior a 0.3.50 o con características no probadas.</td><td><span class="status wip">Detección lista; copia en desarrollo</span></td></tr>
         </tbody>
@@ -342,10 +357,12 @@ sudo dd if=partshield-0.1.0-20261203-amd64.iso of=/dev/sdX bs=4M status=progress
     <h2>Dónde estamos</h2>
     <ul class="roadmap">
       <li class="done"><strong>Motor de copias</strong><span>Detección, modos send y raw, verificación en cinco pasos e informes firmados.</span></li>
-      <li class="now"><strong>Live USB</strong><span>Debian 13 con Secure Boot. Probado en QEMU con BIOS, UEFI y Secure Boot; pruebas en equipos reales en curso.</span></li>
-      <li><strong>Interfaz gráfica</strong><span>Asistente paso a paso y modo avanzado, que muestra cada comando antes de ejecutarlo.</span></li>
-      <li><strong>Modo partclone</strong><span>Copia por bloques usados, con la lista de características probadas.</span></li>
-      <li><strong>Más sistemas de archivos</strong><span>ext4, XFS y la partición EFI, con la misma verificación.</span></li>
+      <li class="done"><strong>Live USB</strong><span>Debian 13 con Secure Boot, probado en QEMU con BIOS, UEFI y Secure Boot. Incluye GParted, TestDisk, PhotoRec y ddrescue en el menú de herramientas.</span></li>
+      <li class="done"><strong>Interfaz gráfica</strong><span>Copiar y restaurar un disco entero, con progreso por bytes, y un modo avanzado que muestra cada comando.</span></li>
+      <li class="now"><strong>Pruebas en equipos reales</strong><span>Copia y restauración de un disco entero verificadas en un ThinkPad T480 con Windows y Linux en Btrfs. En curso en más equipos.</span></li>
+      <li><strong>Imágenes de bloques usados</strong><span>Para NTFS, ext4 y el resto, en vez de copiar también el espacio libre.</span></li>
+      <li><strong>Particiones cifradas con LUKS</strong><span>Desbloquearlas desde la interfaz para copiar y comprobar lo de dentro.</span></li>
+      <li><strong>Interfaz en inglés</strong><span>Hoy está en español, con una bienvenida en inglés al arrancar.</span></li>
     </ul>
   </div>
 </section>
@@ -355,6 +372,8 @@ sudo dd if=partshield-0.1.0-20261203-amd64.iso of=/dev/sdX bs=4M status=progress
     <p class="kicker">Preguntas</p>
     <h2>Preguntas frecuentes</h2>
     <details><summary>¿Toca mis discos al verificar?</summary><p>No. La restauración de prueba se hace en un archivo temporal disperso conectado como dispositivo loop. Tus discos solo se leen durante la copia y solo se escriben si tú pides restaurar sobre ellos.</p></details>
+    <details><summary>¿Qué sistemas de archivos copia?</summary><p>Btrfs, con <code>btrfs send</code>, y sector a sector todo lo demás: NTFS, FAT, exFAT, ext2, ext3, ext4 y XFS, además de la partición EFI y la tabla de particiones. Una partición que no reconoce se copia igual, bit a bit, pero no se puede comprobar por dentro.</p></details>
+    <details><summary>¿Y si Windows tiene BitLocker?</summary><p>La partición se copia cifrada, tal cual, y la copia es idéntica bit a bit. Como no se puede mirar dentro, sale como «sin comprobar del todo», no como comprobada. Ten a mano la clave de recuperación de BitLocker.</p></details>
     <details><summary>¿Puedo copiar un disco montado?</summary><p>En modo send, sí: trabaja sobre un snapshot de solo lectura. En modo raw, no: el origen debe estar desmontado o montado en solo lectura, porque una imagen de un disco que cambia mientras se lee no es coherente.</p></details>
     <details><summary>¿Y si el disco está fallando?</summary><p>Primero conviene sacar una imagen con ddrescue (incluido en la ISO), que lee cada sector una sola vez, y después copiar esa imagen.</p></details>
     <details><summary>¿Funciona con Secure Boot?</summary><p>Sí. La ISO usa el shim y el kernel firmados por Debian, así que arranca con Secure Boot activado sin tocar la BIOS.</p></details>
