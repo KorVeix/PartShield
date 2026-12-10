@@ -58,8 +58,19 @@ pub const MUESTRA: &str = "muestra";
 pub const STEPS: [&str; 5] = [RESTAURAR, ESTRUCTURA, MONTAJE, COMPARACION, MUESTRA];
 
 /// The verdict for a list of steps. `Valid` only when each of [`STEPS`]
-/// appears exactly once and passed; any failure, missing, repeated or
-/// unknown step is `Invalid`; otherwise (something skipped) `Reduced`.
+/// appears exactly once and passed (or does not apply); any failure,
+/// missing, repeated or unknown step is `Invalid`; otherwise (something
+/// skipped) `Reduced`.
+/// «No aplica» solo vale en estructura y montaje: restaurar, comparar y la
+/// muestra aplican siempre.
+fn counts_as_passed(s: &Step) -> bool {
+    match s.status {
+        StepStatus::Passed => true,
+        StepStatus::NotApplicable => s.name == ESTRUCTURA || s.name == MONTAJE,
+        StepStatus::Skipped | StepStatus::Failed => false,
+    }
+}
+
 pub fn verdict_of(steps: &[Step]) -> Verdict {
     let well_formed = steps.len() == STEPS.len()
         && STEPS
@@ -67,7 +78,7 @@ pub fn verdict_of(steps: &[Step]) -> Verdict {
             .all(|n| steps.iter().filter(|s| s.name == *n).count() == 1);
     if !well_formed || steps.iter().any(|s| s.status == StepStatus::Failed) {
         Verdict::Invalid
-    } else if steps.iter().any(|s| s.status != StepStatus::Passed) {
+    } else if steps.iter().any(|s| !counts_as_passed(s)) {
         Verdict::Reduced
     } else {
         Verdict::Valid
@@ -644,6 +655,42 @@ mod tests {
         }
         // Exactly one combination is valid; 2⁵ − 1 are reduced.
         assert_eq!(seen, [1, 31, 211]);
+    }
+
+    /// «No aplica» cuenta como superado en estructura y montaje y en ningún
+    /// otro paso; nunca tapa un fallo.
+    #[test]
+    fn not_applicable_only_counts_for_structure_and_mount() {
+        use StepStatus::*;
+        let v = verdict_of(&steps(&[
+            Passed,
+            NotApplicable,
+            NotApplicable,
+            Passed,
+            Passed,
+        ]));
+        assert_eq!(v, Verdict::Valid);
+        for i in [0, 3, 4] {
+            let mut st = [Passed; 5];
+            st[i] = NotApplicable;
+            assert_eq!(verdict_of(&steps(&st)), Verdict::Reduced, "{}", STEPS[i]);
+        }
+        let v = verdict_of(&steps(&[
+            Passed,
+            NotApplicable,
+            NotApplicable,
+            Failed,
+            Passed,
+        ]));
+        assert_eq!(v, Verdict::Invalid);
+        let v = verdict_of(&steps(&[
+            Passed,
+            NotApplicable,
+            NotApplicable,
+            Passed,
+            Skipped,
+        ]));
+        assert_eq!(v, Verdict::Reduced);
     }
 
     #[test]

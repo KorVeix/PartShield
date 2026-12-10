@@ -614,6 +614,70 @@ fn raw_image_of_hibernated_ntfs_is_never_valid() {
     assert_eq!(step(v, "comparacion"), StepStatus::Passed);
 }
 
+/// Caso real (EFI de 100 MiB en un Chuwi): un FAT32 con el bit sucio hace
+/// que `fsck.vfat -n` salga con 1, pero la copia es idéntica al origen. No
+/// es una copia mala: queda en reducida y dice que el original ya estaba así.
+#[test]
+fn raw_image_of_fat_with_dirty_bit_is_reduced_not_invalid() {
+    if std::env::var_os("PARTSHIELD_E2E").is_none() {
+        eprintln!("omitido: define PARTSHIELD_E2E=1 (necesita root y loop devices)");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = Loop::new(tmp.path(), "origen", 100 << 20);
+    sh("mkfs.vfat", &["-I", "-F", "32", &origin.dev]);
+    // Bit sucio de FAT32: byte 0x41 del sector de arranque, bit 0.
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .open(&origin.dev)
+            .unwrap();
+        f.seek(SeekFrom::Start(0x41)).unwrap();
+        f.write_all(&[0x01]).unwrap();
+        f.sync_all().unwrap();
+    }
+    let fsck = Command::new("fsck.vfat")
+        .args(["-n", &origin.dev])
+        .output()
+        .unwrap();
+    assert_eq!(fsck.status.code(), Some(1), "el origen debe dar fsck 1");
+
+    let dest = tmp.path().join("copias");
+    let (report, _) = backup_raw(
+        &mut Session::new(false),
+        &RawOptions {
+            device: Path::new(&origin.dev),
+            dest_dir: &dest,
+            scratch_dir: Some(tmp.path()),
+            zstd_level: 3,
+            hash: HashAlgo::Blake3,
+            sign_key: None,
+        },
+    )
+    .unwrap();
+    let v = report.verification.as_ref().unwrap();
+    let st = v.steps.iter().find(|s| s.name == "estructura").unwrap();
+    assert_eq!(st.status, StepStatus::Skipped, "{:#?}", v.steps);
+    assert!(
+        st.detail.starts_with("el original ya estaba así"),
+        "{}",
+        st.detail
+    );
+    assert!(st.detail.contains("Dirty bit is set"), "{}", st.detail);
+    // El veredicto entero depende de que este kernel monte FAT.
+    let kernel_has_vfat = fs::read_to_string("/proc/filesystems")
+        .is_ok_and(|f| f.lines().any(|l| l.trim_end().ends_with("vfat")));
+    if kernel_has_vfat {
+        assert_eq!(step(v, "montaje"), StepStatus::Passed);
+        assert_eq!(report.verdict(), Verdict::Reduced, "{:#?}", v.steps);
+    } else {
+        eprintln!("este kernel no monta vfat: montaje y veredicto sin comprobar");
+    }
+    assert_eq!(step(v, "comparacion"), StepStatus::Passed);
+    assert_eq!(step(v, "muestra"), StepStatus::Passed);
+}
+
 /// Disco entero en un solo archivo: la verificación entra en cada partición
 /// (fsck y montaje) y la copia sale válida. La partición sin formato no
 /// cuenta.

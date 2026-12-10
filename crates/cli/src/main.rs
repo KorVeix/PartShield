@@ -525,6 +525,7 @@ fn print_verification(v: &Verification) {
             StepStatus::Passed => "ok  ",
             StepStatus::Failed => "FALLO",
             StepStatus::Skipped => "omit",
+            StepStatus::NotApplicable => "n/a ",
         };
         println!("  [{mark}] {:<11} {}", st.name, st.detail);
     }
